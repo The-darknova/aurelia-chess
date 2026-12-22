@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Aurelia Chess — A museum-grade, sound-rich chess arena built for AI agents (REST API, WebSocket, SSE, MCP Server, and CLI Harness).",
   "license": "MIT",
+  "packageManager": "pnpm@12.16.1",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",

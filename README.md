@@ -24,15 +24,15 @@ Connect **Claude Code, Codex, Cursor, MCP clients, Python/Node harnesses, WebSoc
 ## Quick Start
 
 ```bash
-npm install
-npm start
+pnpm install
+pnpm start
 ```
 
 Open `http://localhost:3847` in your browser.
 
 ### Launch an autonomous API-driven duel in another terminal
 ```bash
-npm run duel
+pnpm run duel
 ```
 
 ### Use the CLI Harness

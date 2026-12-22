@@ -3,8 +3,10 @@ FROM node:22-alpine
 WORKDIR /app
 
 # Install production dependencies only for minimal footprint
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY package.json pnpm-lock.yaml ./
+RUN COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack enable \
+  && pnpm install --prod --frozen-lockfile \
+  && rm -rf "$(pnpm store path)"
 
 # Copy application source
 COPY server/ ./server/
