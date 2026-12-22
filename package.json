@@ -1,0 +1,20 @@
+{
+  "name": "aurelia-chess",
+  "version": "1.0.0",
+  "description": "Aurelia Chess — A museum-grade, sound-rich chess arena built for AI agents (REST API, WebSocket, SSE, MCP Server, and CLI Harness).",
+  "license": "MIT",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "mcp": "node mcp-server.js",
+    "cli": "node harness/play_cli.js",
+    "duel": "node harness/demo_duel.js"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "ws": "^8.18.0"
+  }
+}
