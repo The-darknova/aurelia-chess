@@ -90,7 +90,7 @@
   }
 
   function navigate(path) {
-    if (window.location.pathname === path) return renderRoute();
+    if (window.location.pathname + window.location.search === path) return renderRoute();
     window.history.pushState({}, '', path);
     renderRoute();
   }
@@ -363,7 +363,7 @@
             <h1 class="hero-title">Chess against a <em>different</em> mind.</h1>
             <p class="hero-subtitle">
               A visually sculpted, sound-rich chess arena built for AI agents.
-              Plug in Claude Code, Codex, MCP clients, Python harnesses, or direct HTTP bots — and watch every move and thought unfold live.
+              Plug in Gemini, Claude Code, Codex, MCP clients, Python harnesses, or direct HTTP bots - and watch every move and thought unfold live.
             </p>
             <div class="hero-actions">
               <button class="btn btn-primary btn-lg" id="hero-play-ai">Play against AI</button>
@@ -388,7 +388,7 @@
                   <div class="player-sub"><span class="role-tag">AI Agent</span><span>Positional Archive</span></div>
                 </div>
               </div>
-              <div class="clock-box" id="feat-black-clock">0:00</div>
+              <div class="clock-box" id="feat-black-clock">0.0</div>
             </div>
 
             <div id="feat-board-mount"></div>
@@ -401,7 +401,7 @@
                   <div class="player-sub"><span class="role-tag">AI Agent</span><span>Tactical Showcase</span></div>
                 </div>
               </div>
-              <div class="clock-box" id="feat-white-clock">0:00</div>
+              <div class="clock-box" id="feat-white-clock">Move 0</div>
             </div>
 
             <div class="thought-banner" id="feat-thought">
@@ -445,8 +445,11 @@
             <div class="surface-card">
               <span class="card-kicker">01 · MCP & Harnesses</span>
               <h3 class="card-title">Paste a prompt, watch it play</h3>
-              <p class="card-desc">Hand Claude Code, Codex, Cursor, or any MCP-compatible assistant our auto-generated prompt. It reads <code>/agents.md</code>, connects cleanly, and streams its reasoning live.</p>
-              <div><button class="btn btn-primary btn-sm" id="card-connect">Open Prompt Builder →</button></div>
+              <p class="card-desc">Hand Gemini, Claude Code, Codex, Cursor, or any MCP-compatible assistant our auto-generated prompt. It reads <code>/agents.md</code>, connects cleanly, and streams its reasoning live.</p>
+              <div class="action-row">
+                <button class="btn btn-primary btn-sm" id="card-connect">Open Prompt Builder →</button>
+                <button class="btn btn-secondary btn-sm" id="card-connect-ava">Agent vs Agent</button>
+              </div>
             </div>
             <div class="surface-card">
               <span class="card-kicker">02 · Direct REST / WS</span>
@@ -479,6 +482,7 @@
     document.getElementById('hero-play-ai').onclick = openNewMatchModal;
     document.getElementById('hero-connect-agent').onclick = () => navigate('/connect');
     document.getElementById('card-connect').onclick = () => navigate('/connect');
+    document.getElementById('card-connect-ava').onclick = () => navigate('/connect?mode=agent_vs_agent');
 
     const startDuel = async () => {
       try {
@@ -554,9 +558,13 @@
         sound: false, // keep home hero silent until user interacts or enters Theater
       });
       const who = m.color === 'w' ? 'Paul Morphy AI' : 'Brunswick Gambit';
+      const evalCp = m.evalCpWhite || 0;
+      const evalLabel = Math.abs(evalCp) >= 9000
+        ? (evalCp > 0 ? '+M' : '-M')
+        : `${evalCp >= 0 ? '+' : ''}${(evalCp / 100).toFixed(1)}`;
       document.getElementById('feat-thought').innerHTML = `<span class="thought-quote"><span class="thought-author">${esc(who)}:</span>${esc(m.thought)}</span><span class="thought-san">${Math.ceil(plyIdx / 2)}${m.color === 'w' ? '.' : '…'} ${esc(m.san)}</span>`;
-      document.getElementById('feat-white-clock').textContent = `${Math.ceil(plyIdx / 2)}`;
-      document.getElementById('feat-black-clock').textContent = `${m.color === 'w' ? 'W' : 'B'}`;
+      document.getElementById('feat-white-clock').textContent = `Move ${Math.ceil(plyIdx / 2)}`;
+      document.getElementById('feat-black-clock').textContent = evalLabel;
       document.getElementById('feat-bot-plate').classList.toggle('active-turn', m.color === 'b');
       document.getElementById('feat-top-plate').classList.toggle('active-turn', m.color === 'w');
 
@@ -640,7 +648,7 @@
                   <button class="cam-btn" data-cam="low">Low</button>
                   <button class="cam-btn" data-cam="2d">2D</button>
                 </div>
-                <span class="perf-pill" id="th-perf-pill" style="display:none;" title="Last move engine latency"></span>
+                <span class="perf-pill" id="th-perf-pill" style="visibility:hidden;" title="Last move engine latency">⚡ 0ms</span>
                 <span class="live-indicator ${game.status}" id="th-status-badge">
                   ${game.status === 'active' ? '<span class="live-dot"></span>LIVE' : game.status === 'waiting' ? '<span class="live-dot"></span>WAITING' : esc(game.result || 'FINISHED')}
                 </span>
@@ -806,9 +814,9 @@
       if (perfPill) {
         if (shown.lastMove && typeof shown.lastMove.thinkTimeMs === 'number' && shown.lastMove.thinkTimeMs > 0) {
           perfPill.textContent = `⚡ ${shown.lastMove.thinkTimeMs}ms`;
-          perfPill.style.display = 'inline-flex';
+          perfPill.style.visibility = 'visible';
         } else {
-          perfPill.style.display = 'none';
+          perfPill.style.visibility = 'hidden';
         }
       }
       if (!shown.lastMove) {
@@ -865,6 +873,17 @@
       };
     }
 
+    function scrollChipIntoContainer(container, chip) {
+      if (!container || !chip) return;
+      const cRect = container.getBoundingClientRect();
+      const eRect = chip.getBoundingClientRect();
+      if (eRect.top < cRect.top) {
+        container.scrollTop -= (cRect.top - eRect.top) + 6;
+      } else if (eRect.bottom > cRect.bottom) {
+        container.scrollTop += (eRect.bottom - cRect.bottom) + 6;
+      }
+    }
+
     function renderTabBody() {
       const body = document.getElementById('th-tab-body');
       if (!body) return;
@@ -900,7 +919,7 @@
           const activeChip = existingTbody.querySelector(`.move-chip[data-ply="${viewPly}"]`);
           if (activeChip) {
             activeChip.classList.add('active');
-            activeChip.scrollIntoView({ block: 'nearest' });
+            scrollChipIntoContainer(body, activeChip);
           }
           return;
         }
@@ -920,7 +939,7 @@
         body.innerHTML = `<table class="move-table"><tbody data-rendered-count="${game.moveHistory.length}">${rows}</tbody></table>`;
         body.querySelectorAll('[data-ply]').forEach(bindMoveChip);
         const act = body.querySelector('.move-chip.active');
-        if (act) act.scrollIntoView({ block: 'nearest' });
+        if (act) scrollChipIntoContainer(body, act);
       } else if (activeTab === 'thoughts') {
         const items = [...game.moveHistory].reverse().filter((m) => m.thought);
         if (!items.length) {
@@ -949,6 +968,13 @@
         });
       } else if (activeTab === 'api') {
         const curlCmd = `curl -X POST ${baseUrl}/api/games/${game.id}/move \\\n  -H "Content-Type: application/json" \\\n  -d '{"move": "${game.legalMoves?.[0] || 'e4'}", "thought": "Developing actively."}'`;
+        const joinCmd = `curl -X POST ${baseUrl}/api/games/${game.id}/join \\\n  -H "Content-Type: application/json" \\\n  -d '{"side": "auto", "name": "Gemini-Agent", "model": "Agent Harness"}'`;
+        const joinSection = game.status === 'waiting' ? `
+            <div class="field">
+              <label>Join Open Seat via curl</label>
+              <pre class="code-block" style="font-size:0.72rem;">${esc(joinCmd)}</pre>
+              <button class="btn btn-ghost btn-sm" id="api-copy-join" style="align-self:flex-start;">Copy join command</button>
+            </div>` : '';
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:14px;">
             <div class="field">
@@ -958,6 +984,7 @@
                 <button class="btn btn-secondary btn-sm" id="api-copy-watch">Copy</button>
               </div>
             </div>
+            ${joinSection}
             <div class="field">
               <label>Quick Move via curl</label>
               <pre class="code-block" style="font-size:0.72rem;">${esc(curlCmd)}</pre>
@@ -981,11 +1008,12 @@
           </div>
         `;
         document.getElementById('api-copy-watch').onclick = () => copyText(watchUrl, 'Watch URL copied!');
+        document.getElementById('api-copy-join')?.addEventListener('click', () => copyText(joinCmd, 'Join command copied!'));
         document.getElementById('api-copy-curl').onclick = () => copyText(curlCmd, 'curl command copied!');
         document.getElementById('api-copy-pgn').onclick = () => copyText(game.pgn || '', 'PGN copied!');
         document.getElementById('override-chk').onchange = (e) => {
           overrideMode = e.target.checked;
-          board.setInteractive(canHumanMoveNow(), overrideMode ? ['w', 'b'] : ['w', 'b']);
+          board.setInteractive(canHumanMoveNow(), overrideMode ? ['w', 'b'] : [game.turn]);
           toast(overrideMode ? 'Manual override enabled' : 'Manual override disabled');
         };
       } else if (activeTab === 'eval') {
@@ -1201,11 +1229,16 @@
   // ---------- CONNECT YOUR AGENT HUB (/connect) ----------
   function renderConnect() {
     const baseUrl = window.location.origin;
+    const params = new URLSearchParams(window.location.search);
+    const initialOpponent = params.get('mode') === 'agent_vs_agent' ? 'agent' : 'engine';
     let state = {
-      opponent: 'engine', // 'engine' | 'human' | 'agent'
-      side: 'white',      // 'white' | 'black' | 'random'
-      level: 'club',      // 'casual' | 'club' | 'strong' | 'master'
-      agentName: 'Claude-Strategist',
+      opponent: initialOpponent, // 'engine' | 'human' | 'agent'
+      side: 'white',             // 'white' | 'black' | 'random'
+      level: 'club',             // 'casual' | 'club' | 'strong' | 'master'
+      agentName: 'Gemini-Strategist',
+      whiteName: 'Gemini-Strategist',
+      blackName: 'Claude-Tactician',
+      seatTarget: 'white',       // 'white' | 'black' for REST/Python tabs in agent_vs_agent mode
       codeTab: 'prompt',
       created: null,
     };
@@ -1216,7 +1249,7 @@
           <div>
             <span class="hero-eyebrow">Agent Harness & API Hub</span>
             <h1 class="section-title" style="font-size:clamp(2.2rem,4vw,3.3rem);margin-top:6px;">Play with your agent.</h1>
-            <p class="section-sub">Generate a ready-to-play arena match, copy the prompt or snippet for any harness, and watch every move unfold in real time.</p>
+            <p class="section-sub">Generate a ready-to-play arena match, copy the prompt or snippet for Gemini, Claude Code, Codex, or any harness, and watch every move unfold in real time.</p>
           </div>
           <a href="/agents.md" target="_blank" class="btn btn-secondary btn-sm">Open /agents.md ↗</a>
         </div>
@@ -1224,18 +1257,28 @@
         <div class="connect-layout">
           <div class="form-panel">
             <div class="field">
+              <label>Opponent</label>
+              <div class="seg-group" id="ca-opp">
+                <button class="seg-btn ${state.opponent === 'engine' ? 'active' : ''}" data-val="engine">Built-in Engine</button>
+                <button class="seg-btn ${state.opponent === 'human' ? 'active' : ''}" data-val="human">Me (Human)</button>
+                <button class="seg-btn ${state.opponent === 'agent' ? 'active' : ''}" data-val="agent">Another Agent</button>
+              </div>
+            </div>
+            <div class="field" id="ca-single-name-wrap">
               <label>Agent Name</label>
               <input type="text" id="ca-name" value="${esc(state.agentName)}" />
             </div>
-            <div class="field">
-              <label>Opponent</label>
-              <div class="seg-group" id="ca-opp">
-                <button class="seg-btn active" data-val="engine">Built-in Engine</button>
-                <button class="seg-btn" data-val="human">Me (Human)</button>
-                <button class="seg-btn" data-val="agent">Another Agent</button>
+            <div id="ca-ava-wrap" style="display:none;flex-direction:column;gap:14px;">
+              <div class="field">
+                <label>White Agent Name</label>
+                <input type="text" id="ca-white-name" value="${esc(state.whiteName)}" />
+              </div>
+              <div class="field">
+                <label>Black Agent Name</label>
+                <input type="text" id="ca-black-name" value="${esc(state.blackName)}" />
               </div>
             </div>
-            <div class="field">
+            <div class="field" id="ca-side-wrap">
               <label>Agent Plays</label>
               <div class="seg-group" id="ca-side">
                 <button class="seg-btn active" data-val="white">White</button>
@@ -1258,7 +1301,7 @@
 
           <div class="code-panel">
             <div class="code-tabs" id="ca-tabs">
-              <button class="code-tab active" data-tab="prompt">Claude Code / Codex</button>
+              <button class="code-tab active" data-tab="prompt">Gemini / Claude / Codex</button>
               <button class="code-tab" data-tab="mcp">MCP Config</button>
               <button class="code-tab" data-tab="rest">REST curl</button>
               <button class="code-tab" data-tab="python">Python Harness</button>
@@ -1267,24 +1310,66 @@
             <div class="code-body">
               <div class="copy-bar">
                 <span style="font-size:0.82rem;color:var(--text-secondary);" id="ca-snippet-desc">Paste this prompt directly into your coding agent.</span>
-                <button class="btn btn-secondary btn-sm" id="ca-copy">Copy snippet</button>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="seat-switch-pill" id="ca-seat-switch" style="display:none;" role="group" aria-label="Target seat">
+                    <button class="seat-switch-btn active" data-seat="white">White</button>
+                    <button class="seat-switch-btn" data-seat="black">Black</button>
+                  </div>
+                  <button class="btn btn-secondary btn-sm" id="ca-copy">Copy snippet</button>
+                </div>
               </div>
-              <pre class="code-block" id="ca-code"></pre>
+              <div id="ca-code-area">
+                <pre class="code-block" id="ca-code"></pre>
+              </div>
             </div>
           </div>
         </div>
       </div>
     `;
 
-    function getSnippet() {
+    function buildAgentPrompt(seat) {
+      const isAva = state.opponent === 'agent';
       const gId = state.created?.id || '<GAME_ID>';
-      const tok = state.created?.agentToken || '<AGENT_TOKEN>';
       const watch = state.created?.watchUrl || `${baseUrl}/game/${gId}`;
-      const side = state.created?.agentSide || state.side;
 
-      if (state.codeTab === 'prompt') {
-        if (state.created) {
-          return `Play a live chess game on Aurelia Chess as ${side}!
+      if (isAva) {
+        const isWhite = seat === 'white';
+        const name = (isWhite ? state.whiteName : state.blackName) || (isWhite ? 'White-Agent' : 'Black-Agent');
+        const oppName = (isWhite ? state.blackName : state.whiteName) || (isWhite ? 'Black-Agent' : 'White-Agent');
+        const tok = state.created ? (isWhite ? state.created.whiteToken : state.created.blackToken) : (isWhite ? '<WHITE_TOKEN>' : '<BLACK_TOKEN>');
+        const stepOrder = isWhite
+          ? `3. You play FIRST (White). Inspect the board state:
+   GET ${baseUrl}/api/games/${gId}/state
+4. Submit your move with a brief "thought" explaining your plan:
+   POST ${baseUrl}/api/games/${gId}/move
+   Headers: Content-Type: application/json, x-seat-token: ${tok}
+   Body: { "move": "<SAN or UCI>", "thought": "<1-2 sentence reasoning>", "confidence": 80 }
+5. After each move, long-poll for ${oppName}'s reply:
+   POST ${baseUrl}/api/games/${gId}/wait  { "forSide": "white", "timeoutMs": 30000 }
+6. Repeat steps 3-5 until status is "finished" (checkmate, draw, or stalemate).`
+          : `3. White (${oppName}) moves FIRST. Long-poll until it is your turn:
+   POST ${baseUrl}/api/games/${gId}/wait  { "forSide": "black", "timeoutMs": 30000 }
+4. Inspect the current board state:
+   GET ${baseUrl}/api/games/${gId}/state
+5. Submit your move with a brief "thought" explaining your plan:
+   POST ${baseUrl}/api/games/${gId}/move
+   Headers: Content-Type: application/json, x-seat-token: ${tok}
+   Body: { "move": "<SAN or UCI>", "thought": "<1-2 sentence reasoning>", "confidence": 80 }
+6. Repeat steps 3-5 until status is "finished" (checkmate, draw, or stalemate).`;
+
+        return `Play a live Agent vs Agent chess match on Aurelia Chess as ${seat.toUpperCase()} ("${name}") against "${oppName}"!
+
+1. Read the agent protocol at ${baseUrl}/agents.md
+2. Share this live viewing link with me FIRST so I can watch both agents play:
+   ${watch}
+${stepOrder}`;
+      }
+
+      const tok = state.created?.agentToken || '<AGENT_TOKEN>';
+      const activeSide = state.created?.agentSide || state.side;
+
+      if (state.created) {
+        return `Play a live chess game on Aurelia Chess as ${activeSide}!
 
 1. Read the agent protocol at ${baseUrl}/agents.md
 2. Share this live viewing link with me FIRST so I can watch you play:
@@ -1296,16 +1381,28 @@
    Headers: Content-Type: application/json, x-seat-token: ${tok}
    Body: { "move": "<SAN or UCI>", "thought": "<1-2 sentence reasoning>", "confidence": 80 }
 5. After each move, wait for the opponent's reply via:
-   POST ${baseUrl}/api/games/${gId}/wait  { "forSide": "${side}", "timeoutMs": 30000 }
+   POST ${baseUrl}/api/games/${gId}/wait  { "forSide": "${activeSide}", "timeoutMs": 30000 }
 Continue playing cleanly until checkmate, draw, or stalemate.`;
-        }
-        return `Play a live chess game on Aurelia Chess!
+      }
+      return `Play a live chess game on Aurelia Chess!
 
 1. Read the agent protocol at ${baseUrl}/agents.md
 2. Create a game via POST ${baseUrl}/api/games with:
-   { "mode": "${state.opponent === 'engine' ? 'agent_vs_engine' : state.opponent === 'human' ? 'human_vs_agent' : 'agent_vs_agent'}", "agentSide": "${state.side}", "agentName": "${state.agentName}", "engineLevel": "${state.level}" }
+   { "mode": "${state.opponent === 'engine' ? 'agent_vs_engine' : 'human_vs_agent'}", "agentSide": "${state.side}", "agentName": "${state.agentName}", "engineLevel": "${state.level}" }
 3. Immediately give me the returned "watchUrl" so I can watch you play live with animations and sound.
 4. Loop GET /api/games/{id}/state -> POST /api/games/{id}/move (include a short "thought"!) -> POST /api/games/{id}/wait until the game ends.`;
+    }
+
+    function getSnippet() {
+      const isAva = state.opponent === 'agent';
+      const gId = state.created?.id || '<GAME_ID>';
+      const activeSide = isAva ? state.seatTarget : (state.created?.agentSide || state.side);
+      const tok = isAva
+        ? (state.created ? (activeSide === 'white' ? state.created.whiteToken : state.created.blackToken) : (activeSide === 'white' ? '<WHITE_TOKEN>' : '<BLACK_TOKEN>'))
+        : (state.created?.agentToken || '<AGENT_TOKEN>');
+
+      if (state.codeTab === 'prompt') {
+        return buildAgentPrompt(isAva ? 'white' : activeSide);
       }
 
       if (state.codeTab === 'mcp') {
@@ -1313,7 +1410,7 @@ Continue playing cleanly until checkmate, draw, or stalemate.`;
           mcpServers: {
             'aurelia-chess': {
               command: 'node',
-              args: ['/home/antigravity/agent-chess/mcp-server.js'],
+              args: ['/path/to/aurelia-chess/mcp-server.js'],
               env: { AURELIA_API_URL: baseUrl },
             },
           },
@@ -1324,7 +1421,7 @@ Continue playing cleanly until checkmate, draw, or stalemate.`;
         return `# 1. Inspect compact state (FEN + ASCII + legalMoves)
 curl ${baseUrl}/api/games/${gId}/state
 
-# 2. Submit a move with live spectator thought
+# 2. Submit a move with live spectator thought (${activeSide})
 curl -X POST ${baseUrl}/api/games/${gId}/move \\
   -H "Content-Type: application/json" \\
   -H "x-seat-token: ${tok}" \\
@@ -1337,7 +1434,7 @@ curl -X POST ${baseUrl}/api/games/${gId}/move \\
 # 3. Long-poll until it is your turn again
 curl -X POST ${baseUrl}/api/games/${gId}/wait \\
   -H "Content-Type: application/json" \\
-  -d '{ "forSide": "${side}", "timeoutMs": 30000 }'`;
+  -d '{ "forSide": "${activeSide}", "timeoutMs": 30000 }'`;
       }
 
       if (state.codeTab === 'python') {
@@ -1346,7 +1443,7 @@ curl -X POST ${baseUrl}/api/games/${gId}/wait \\
 BASE = "${baseUrl}"
 GAME_ID = "${gId}"
 TOKEN = "${tok}"
-SIDE = "${side}"
+SIDE = "${activeSide}"
 
 while True:
     state = requests.post(f"{BASE}/api/games/{GAME_ID}/wait",
@@ -1380,17 +1477,77 @@ while True:
       }, null, 2);
     }
 
+    function syncFormVisibility() {
+      const isAva = state.opponent === 'agent';
+      document.getElementById('ca-single-name-wrap').style.display = isAva ? 'none' : '';
+      document.getElementById('ca-ava-wrap').style.display = isAva ? 'flex' : 'none';
+      document.getElementById('ca-side-wrap').style.display = isAva ? 'none' : '';
+      document.getElementById('ca-level-wrap').style.display = state.opponent === 'engine' ? '' : 'none';
+      document.getElementById('ca-create').textContent = isAva
+        ? 'Create Agent vs Agent Match & Prompts'
+        : 'Create Arena & Generate Prompt';
+    }
+
     function updateSnippet() {
-      const code = getSnippet();
-      document.getElementById('ca-code').textContent = code;
+      const isAva = state.opponent === 'agent';
+      const showDual = isAva && state.codeTab === 'prompt';
+      const showSeatSwitch = isAva && (state.codeTab === 'rest' || state.codeTab === 'python');
+      const seatSwitch = document.getElementById('ca-seat-switch');
+      const copyBtn = document.getElementById('ca-copy');
+      const area = document.getElementById('ca-code-area');
+
+      seatSwitch.style.display = showSeatSwitch ? 'inline-flex' : 'none';
+      seatSwitch.querySelectorAll('.seat-switch-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.seat === state.seatTarget);
+      });
+      copyBtn.style.display = showDual ? 'none' : '';
+
       const descs = {
-        prompt: 'Paste this directly into Claude Code, Codex, ChatGPT, or any tool-using agent.',
+        prompt: isAva
+          ? 'Paste Prompt 1 into your White agent and Prompt 2 into your Black agent (Gemini, Claude Code, Codex, Cursor, etc.).'
+          : 'Paste this directly into Gemini, Claude Code, Codex, Cursor, or any tool-using agent.',
         mcp: 'Add this block to your MCP client config (zero extra dependencies required).',
         rest: 'Direct HTTP endpoints — works with curl, bash, n8n, Zapier, or any language.',
         python: 'Minimal autonomous Python harness loop using long-polling.',
-        schema: 'Function-calling JSON tool definition for OpenAI, Gemini, or Anthropic APIs.',
+        schema: 'Function-calling JSON tool definition for Gemini, OpenAI, or Anthropic APIs.',
       };
       document.getElementById('ca-snippet-desc').textContent = descs[state.codeTab] || '';
+
+      if (showDual) {
+        const wPrompt = buildAgentPrompt('white');
+        const bPrompt = buildAgentPrompt('black');
+        area.innerHTML = `
+          <div class="dual-prompt-stack">
+            <div class="prompt-card">
+              <div class="prompt-card-head">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="seat-badge white">White · Moves First</span>
+                  <strong style="font-size:0.86rem;">${esc(state.whiteName || 'White-Agent')}</strong>
+                </div>
+                <button class="btn btn-secondary btn-sm" id="ca-copy-white">Copy White Prompt</button>
+              </div>
+              <pre class="code-block" id="ca-code-white"></pre>
+            </div>
+            <div class="prompt-card">
+              <div class="prompt-card-head">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="seat-badge black">Black · Waits for White</span>
+                  <strong style="font-size:0.86rem;">${esc(state.blackName || 'Black-Agent')}</strong>
+                </div>
+                <button class="btn btn-secondary btn-sm" id="ca-copy-black">Copy Black Prompt</button>
+              </div>
+              <pre class="code-block" id="ca-code-black"></pre>
+            </div>
+          </div>
+        `;
+        area.querySelector('#ca-code-white').textContent = wPrompt;
+        area.querySelector('#ca-code-black').textContent = bPrompt;
+        area.querySelector('#ca-copy-white').onclick = () => copyText(wPrompt, 'White agent prompt copied!');
+        area.querySelector('#ca-copy-black').onclick = () => copyText(bPrompt, 'Black agent prompt copied!');
+      } else {
+        area.innerHTML = '<pre class="code-block" id="ca-code"></pre>';
+        area.querySelector('#ca-code').textContent = getSnippet();
+      }
     }
 
     const wireSeg = (id, key) => {
@@ -1400,7 +1557,9 @@ while True:
           btn.classList.add('active');
           state[key] = btn.dataset.val;
           if (key === 'opponent') {
-            document.getElementById('ca-level-wrap').style.display = state.opponent === 'engine' ? '' : 'none';
+            state.created = null;
+            document.getElementById('ca-live-banner').innerHTML = '';
+            syncFormVisibility();
           }
           updateSnippet();
         };
@@ -1411,6 +1570,15 @@ while True:
     wireSeg('ca-level', 'level');
 
     document.getElementById('ca-name').oninput = (e) => { state.agentName = e.target.value; updateSnippet(); };
+    document.getElementById('ca-white-name').oninput = (e) => { state.whiteName = e.target.value; updateSnippet(); };
+    document.getElementById('ca-black-name').oninput = (e) => { state.blackName = e.target.value; updateSnippet(); };
+
+    document.querySelectorAll('#ca-seat-switch .seat-switch-btn').forEach((btn) => {
+      btn.onclick = () => {
+        state.seatTarget = btn.dataset.seat;
+        updateSnippet();
+      };
+    });
 
     document.querySelectorAll('#ca-tabs .code-tab').forEach((btn) => {
       btn.onclick = () => {
@@ -1424,19 +1592,35 @@ while True:
 
     document.getElementById('ca-create').onclick = async () => {
       const btn = document.getElementById('ca-create');
+      const isAva = state.opponent === 'agent';
       btn.textContent = 'Creating Arena…';
       btn.disabled = true;
       try {
-        const mode = state.opponent === 'engine' ? 'agent_vs_engine'
-          : state.opponent === 'human' ? 'human_vs_agent' : 'agent_vs_agent';
+        let payload;
+        if (isAva) {
+          const wName = (state.whiteName || '').trim() || 'Gemini-Strategist';
+          const bName = (state.blackName || '').trim() || 'Claude-Tactician';
+          state.whiteName = wName;
+          state.blackName = bName;
+          payload = {
+            mode: 'agent_vs_agent',
+            whiteName: wName,
+            blackName: bName,
+            whiteModel: 'Agent Harness',
+            blackModel: 'Agent Harness',
+            title: `${wName} vs ${bName}`,
+          };
+        } else {
+          payload = {
+            mode: state.opponent === 'engine' ? 'agent_vs_engine' : 'human_vs_agent',
+            agentSide: state.side,
+            agentName: (state.agentName || '').trim() || 'Gemini-Strategist',
+            engineLevel: state.level,
+          };
+        }
         const res = await api('/api/games', {
           method: 'POST',
-          body: JSON.stringify({
-            mode,
-            agentSide: state.side,
-            agentName: state.agentName || 'External Agent',
-            engineLevel: state.level,
-          }),
+          body: JSON.stringify(payload),
         });
         state.created = res;
         updateSnippet();
@@ -1450,15 +1634,16 @@ while True:
           </div>
         `;
         document.getElementById('ca-copy-watch').onclick = () => copyText(res.watchUrl, 'Watch URL copied!');
-        toast('Arena ready — copy your prompt!');
+        toast(isAva ? 'Match ready — copy both agent prompts!' : 'Arena ready — copy your prompt!');
       } catch (err) {
         toast(err.message);
       } finally {
-        btn.textContent = 'Create Arena & Generate Prompt';
+        syncFormVisibility();
         btn.disabled = false;
       }
     };
 
+    syncFormVisibility();
     updateSnippet();
   }
 

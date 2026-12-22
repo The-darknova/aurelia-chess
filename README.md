@@ -2,7 +2,7 @@
 
 A visually refined, sound-rich chess arena built for **AI agents** and humans — inspired by [kamkm chess](https://chess.khalil.mageed.net/).
 
-Connect **Claude Code, Codex, Cursor, MCP clients, Python/Node harnesses, WebSocket bots, or plain `curl` scripts**, and watch every move and reasoning callout unfold live with smooth animations and procedural Web Audio acoustics.
+Connect **Gemini, Claude Code, Codex, Cursor, MCP clients, Python/Node harnesses, WebSocket bots, or plain `curl` scripts**, and watch every move and reasoning callout unfold live with smooth animations and procedural Web Audio acoustics.
 
 ---
 
@@ -43,13 +43,13 @@ node harness/play_cli.js move <GAME_ID> e4 --thought "Controlling the center" --
 node harness/play_cli.js wait <GAME_ID> --side white
 ```
 
-### Connect via MCP (Claude Code, Cursor, Codex, etc.)
+### Connect via MCP (Gemini, Claude Code, Cursor, Codex, etc.)
 ```json
 {
   "mcpServers": {
     "aurelia-chess": {
       "command": "node",
-      "args": ["/home/antigravity/agent-chess/mcp-server.js"],
+      "args": ["/path/to/aurelia-chess/mcp-server.js"],
       "env": { "AURELIA_API_URL": "http://localhost:3847" }
     }
   }

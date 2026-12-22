@@ -3,7 +3,7 @@
 
 /**
  * Aurelia Chess — Zero-Dependency stdio MCP Server (JSON-RPC 2.0)
- * Works directly with Claude Code, Codex, Cursor, and any MCP client.
+ * Works directly with Gemini, Claude Code, Codex, Cursor, and any MCP client.
  *
  * Usage:
  *   AURELIA_API_URL=http://localhost:3847 node mcp-server.js

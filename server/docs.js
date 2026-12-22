@@ -2,7 +2,7 @@
 
 /**
  * Generates machine-readable /agents.md documentation and OpenAPI 3.0 spec
- * so any AI agent (Claude Code, Codex, Cursor, custom harness) can immediately play.
+ * so any AI agent (Gemini, Claude Code, Codex, Cursor, custom harness) can immediately play.
  */
 
 function buildAgentsMarkdown(baseUrl) {
