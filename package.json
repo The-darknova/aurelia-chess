@@ -11,6 +11,8 @@
     "mcp": "node mcp-server.js",
     "cli": "node harness/play_cli.js",
     "duel": "node harness/demo_duel.js",
+    "check": "node -e \"const{execFileSync}=require('child_process');for(const f of ['server/index.js','server/store.js','server/engine.js','server/engine-pool.js','server/engine-worker.js','server/docs.js','server/security.js','mcp-server.js','public/js/boot.js','public/js/pieces.js','public/js/sound.js','public/js/board.js','public/js/app.js','harness/play_cli.js','harness/demo_duel.js','scripts/benchmark.js','scripts/test-e2e.js'])execFileSync(process.execPath,['--check',f],{stdio:'inherit'});console.log('Syntax check passed (17 files)')\"",
+    "test": "node scripts/test-e2e.js",
     "bench": "node scripts/benchmark.js"
   },
   "dependencies": {

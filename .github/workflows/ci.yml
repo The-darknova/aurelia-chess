@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
+
+jobs:
+  verify:
+    name: Syntax, E2E & Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24 & pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Syntax check all JS files
+        run: pnpm run check
+
+      - name: Run E2E, SQLite, asset hashing & security suite
+        run: pnpm test
+
+      - name: Audit production dependencies (high/critical)
+        run: pnpm audit --prod --audit-level=high
+
+  docker:
+    name: Hardened Docker Build & Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build hardened image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: aurelia-chess:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify locked-down container E2E
+        run: |
+          set -euo pipefail
+          docker run -d --rm \
+            --name aurelia-ci \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+            --tmpfs /app/data:rw,noexec,nosuid,uid=1000,gid=1000,size=32m \
+            --memory=256m --cpus=1 \
+            -p 127.0.0.1:3847:3847 \
+            aurelia-chess:ci
+
+          trap 'docker stop aurelia-ci >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3847/api/health >/dev/null; then break; fi
+            sleep 0.2
+          done
+
+          # Verify numeric non-root user, zero capabilities, stripped pkg managers, read-only app tree
+          test "$(docker exec aurelia-ci id -u)" = "1000"
+          docker exec aurelia-ci grep -q "CapEff:.*0000000000000000" /proc/1/status
+          docker exec aurelia-ci sh -c '! command -v npm && ! command -v yarn && ! command -v corepack'
+          docker exec aurelia-ci sh -c '! touch /app/server/pwn 2>/dev/null'
+
+          # Verify healthcheck + authenticated SQLite move
+          docker exec aurelia-ci node -e "fetch('http://127.0.0.1:3847/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+          RESP=$(curl -sf -X POST http://127.0.0.1:3847/api/games -H "Content-Type: application/json" -d '{"mode":"agent_vs_agent","whiteName":"CiW","blackName":"CiB"}')
+          GID=$(echo "$RESP" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).id)")
+          WTOK=$(echo "$RESP" | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).whiteToken)")
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:3847/api/games/$GID/move" -H 'Content-Type: application/json' -d '{"move":"e4"}')" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:3847/api/games/$GID/move" -H 'Content-Type: application/json' -H "x-seat-token: $WTOK" -d '{"move":"e4"}')" = "200"
+
+  benchmark:
+    name: Performance Benchmark
+    needs: verify
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24 & pnpm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Run benchmark & publish step summary
+        run: |
+          {
+            echo "### Aurelia Chess Benchmark"
+            echo '```text'
+            pnpm bench
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
