@@ -43,7 +43,7 @@ const MAX_WS_GLOBAL = Number(process.env.MAX_WS_GLOBAL || 500);
 const MAX_SSE_PER_IP = Number(process.env.MAX_SSE_PER_IP || 10);
 const MAX_WAIT_PER_IP = Number(process.env.MAX_WAIT_PER_IP || 20);
 
-const MIME_TYPES = {
+const TEXT_MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -53,35 +53,139 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-// Pre-compress static text assets into memory once at startup (br + gzip + raw)
+const BINARY_MIME_TYPES = {
+  '.avif': 'image/avif',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+// Dynamic content-hashed static asset cache (Cloudflare-friendly cache busting)
+// - Hashed URLs (/js/app.<hash>.js, /styles.<hash>.css, /assets/hero.<hash>.avif)
+//   are served with 1-year immutable caching for maximum edge/browser speed.
+// - HTML & unhashed fallback URLs send CDN-Cache-Control: no-store so Cloudflare
+//   always serves the latest manifest immediately after any deploy without purging.
 const staticCache = new Map();
-function buildStaticCache(dir, prefix = '') {
-  if (!fs.existsSync(dir)) return;
+const assetManifest = new Map(); // originalUrl -> hashedUrl
+
+function makeHashedUrl(urlPath, buf) {
+  const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 10);
+  const ext = path.extname(urlPath);
+  const base = urlPath.slice(0, -ext.length);
+  return `${base}.${hash}${ext}`;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function rewriteAssetRefs(text, manifest) {
+  if (!manifest.size) return text;
+  // Sort longest paths first so prefixes never collide
+  const keys = Array.from(manifest.keys()).sort((a, b) => b.length - a.length);
+  let out = text;
+  for (const orig of keys) {
+    const hashed = manifest.get(orig);
+    // Match exact asset path delimited by quotes, whitespace, commas, or parens
+    const re = new RegExp(`(?<=['"(\`\\s,])${escapeRegExp(orig)}(?=['")\`\\s,;?#])`, 'g');
+    out = out.replace(re, hashed);
+  }
+  return out;
+}
+
+function collectPublicFiles(dir, prefix = '', out = []) {
+  if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     const urlPath = `${prefix}/${entry.name}`;
-    if (entry.isDirectory()) {
-      buildStaticCache(full, urlPath);
-      continue;
-    }
-    const ext = path.extname(entry.name).toLowerCase();
-    const contentType = MIME_TYPES[ext];
-    if (!contentType) continue;
-    const raw = fs.readFileSync(full);
-    const br = zlib.brotliCompressSync(raw, {
-      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 },
-    });
-    const gzip = zlib.gzipSync(raw, { level: 9 });
-    const etag = `"${crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
-    const isHtml = ext === '.html';
-    staticCache.set(urlPath, {
-      raw,
+    if (entry.isDirectory()) collectPublicFiles(full, urlPath, out);
+    else out.push({ full, urlPath, ext: path.extname(entry.name).toLowerCase() });
+  }
+  return out;
+}
+
+function registerStaticAsset(urlPath, buf, contentType, { compressible, hashedUrl = null }) {
+  const etag = `"${crypto.createHash('sha256').update(buf).digest('base64url').slice(0, 16)}"`;
+  const br = compressible
+    ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } })
+    : null;
+  const gzip = compressible ? zlib.gzipSync(buf, { level: 9 }) : null;
+
+  // Unhashed URL (or HTML): revalidate & never cache at CDN edge
+  staticCache.set(urlPath, {
+    raw: buf,
+    br,
+    gzip,
+    etag,
+    contentType,
+    compressible,
+    cacheControl: 'no-cache, must-revalidate',
+    cdnCacheControl: 'no-store',
+  });
+
+  // Content-hashed URL: 1-year immutable browser + Cloudflare edge cache
+  if (hashedUrl) {
+    assetManifest.set(urlPath, hashedUrl);
+    staticCache.set(hashedUrl, {
+      raw: buf,
       br,
       gzip,
       etag,
       contentType,
-      cacheControl: isHtml ? 'no-cache' : 'public, max-age=86400',
+      compressible,
+      cacheControl: 'public, max-age=31536000, immutable',
+      cdnCacheControl: null,
     });
+  }
+}
+
+function buildStaticCache(dir) {
+  const files = collectPublicFiles(dir);
+  const binaries = [];
+  const vendorAndCss = [];
+  const appScripts = [];
+  const htmlFiles = [];
+
+  for (const f of files) {
+    if (BINARY_MIME_TYPES[f.ext]) binaries.push(f);
+    else if (f.ext === '.html') htmlFiles.push(f);
+    else if (TEXT_MIME_TYPES[f.ext]) {
+      if (f.urlPath.startsWith('/vendor/') || f.ext === '.css') vendorAndCss.push(f);
+      else appScripts.push(f);
+    }
+  }
+
+  // Pass 1: Binary assets (images, fonts) -> hashed first so JS/CSS can reference them
+  for (const f of binaries) {
+    const raw = fs.readFileSync(f.full);
+    const hashedUrl = makeHashedUrl(f.urlPath, raw);
+    registerStaticAsset(f.urlPath, raw, BINARY_MIME_TYPES[f.ext], { compressible: false, hashedUrl });
+  }
+
+  // Pass 2a: Vendor JS & CSS (rewrite any binary refs before hashing)
+  for (const f of vendorAndCss) {
+    const rewritten = rewriteAssetRefs(fs.readFileSync(f.full, 'utf8'), assetManifest);
+    const buf = Buffer.from(rewritten, 'utf8');
+    const hashedUrl = makeHashedUrl(f.urlPath, buf);
+    registerStaticAsset(f.urlPath, buf, TEXT_MIME_TYPES[f.ext], { compressible: true, hashedUrl });
+  }
+
+  // Pass 2b: App JS (boot.js imports /vendor/chess.js, app.js references /assets/*)
+  for (const f of appScripts) {
+    const rewritten = rewriteAssetRefs(fs.readFileSync(f.full, 'utf8'), assetManifest);
+    const buf = Buffer.from(rewritten, 'utf8');
+    const hashedUrl = makeHashedUrl(f.urlPath, buf);
+    registerStaticAsset(f.urlPath, buf, TEXT_MIME_TYPES[f.ext], { compressible: true, hashedUrl });
+  }
+
+  // Pass 3: HTML entrypoints (rewrite all CSS/JS refs to their content-hashed URLs)
+  for (const f of htmlFiles) {
+    const rewritten = rewriteAssetRefs(fs.readFileSync(f.full, 'utf8'), assetManifest);
+    const buf = Buffer.from(rewritten, 'utf8');
+    registerStaticAsset(f.urlPath, buf, TEXT_MIME_TYPES[f.ext], { compressible: true, hashedUrl: null });
   }
 }
 buildStaticCache(PUBLIC_DIR);
@@ -95,17 +199,27 @@ function sendCachedStatic(req, res, asset) {
   res.setHeader('Content-Type', asset.contentType);
   res.setHeader('ETag', asset.etag);
   res.setHeader('Cache-Control', asset.cacheControl);
-  res.setHeader('Vary', 'Accept-Encoding');
+  if (asset.cdnCacheControl) {
+    res.setHeader('CDN-Cache-Control', asset.cdnCacheControl);
+    res.setHeader('Cloudflare-CDN-Cache-Control', asset.cdnCacheControl);
+  }
 
   let payload = asset.raw;
-  if (acceptEnc.includes('br') && asset.br.length < asset.raw.length) {
-    res.setHeader('Content-Encoding', 'br');
-    payload = asset.br;
-  } else if (acceptEnc.includes('gzip') && asset.gzip.length < asset.raw.length) {
-    res.setHeader('Content-Encoding', 'gzip');
-    payload = asset.gzip;
+  if (asset.compressible) {
+    res.setHeader('Vary', 'Accept-Encoding');
+    if (acceptEnc.includes('br') && asset.br && asset.br.length < asset.raw.length) {
+      res.setHeader('Content-Encoding', 'br');
+      payload = asset.br;
+    } else if (acceptEnc.includes('gzip') && asset.gzip && asset.gzip.length < asset.raw.length) {
+      res.setHeader('Content-Encoding', 'gzip');
+      payload = asset.gzip;
+    }
   }
   res.setHeader('Content-Length', payload.length);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
   res.end(payload);
 }
 
