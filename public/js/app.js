@@ -25,6 +25,54 @@
       .replace(/"/g, '&quot;');
   }
 
+  function safeHexColor(val, fallback = '#c9a45c') {
+    return typeof val === 'string' && /^#[0-9a-f]{6}$/i.test(val.trim()) ? val.trim() : fallback;
+  }
+
+  // Local capability-token vault so creators seamlessly control their own games without logins
+  const TOKEN_STORE_KEY = 'aurelia_tokens_v1';
+  function readTokenVault() {
+    try {
+      const raw = localStorage.getItem(TOKEN_STORE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  function saveGameTokens(res) {
+    if (!res || !res.id) return;
+    try {
+      const vault = readTokenVault();
+      vault[res.id] = {
+        white: res.whiteToken || null,
+        black: res.blackToken || null,
+        human: res.humanToken || null,
+        agent: res.agentToken || null,
+        creator: res.creatorToken || null,
+        ts: Date.now(),
+      };
+      const keys = Object.keys(vault);
+      if (keys.length > 100) {
+        keys
+          .sort((a, b) => (vault[a]?.ts || 0) - (vault[b]?.ts || 0))
+          .slice(0, keys.length - 100)
+          .forEach((k) => delete vault[k]);
+      }
+      localStorage.setItem(TOKEN_STORE_KEY, JSON.stringify(vault));
+    } catch (_) {}
+  }
+  function getGameTokens(gameId) {
+    return readTokenVault()[gameId] || null;
+  }
+  function pickSeatToken(game, preferredSide = null) {
+    const t = getGameTokens(game.id);
+    if (!t) return null;
+    if (preferredSide && t[preferredSide]) return t[preferredSide];
+    const activeSide = game.turn === 'w' ? 'white' : 'black';
+    return t[activeSide] || t.human || t.creator || t.white || t.black || null;
+  }
+
   function toast(msg) {
     const el = document.createElement('div');
     el.className = 'toast';
@@ -273,6 +321,10 @@
               <button class="seg-btn" data-val="rapid">10+5</button>
             </div>
           </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
+            <input type="checkbox" id="nm-unlisted" style="width:auto;" />
+            Unlisted match (hidden from public History, link-only)
+          </label>
           <div class="action-row" style="justify-content:flex-end; margin-top:4px;">
             <button class="btn btn-secondary" id="nm-cancel">Cancel</button>
             <button class="btn btn-primary" id="nm-start">Begin Match</button>
@@ -315,6 +367,7 @@
       btn.disabled = true;
       try {
         const name = modalRoot.querySelector('#nm-name').value.trim() || 'Guest Player';
+        const unlisted = Boolean(modalRoot.querySelector('#nm-unlisted')?.checked);
         const res = await api('/api/games', {
           method: 'POST',
           body: JSON.stringify({
@@ -323,8 +376,10 @@
             humanSide: side,
             engineLevel: level,
             timeControl: tc,
+            unlisted,
           }),
         });
+        saveGameTokens(res);
         close();
         navigate(`/game/${res.id}`);
       } catch (err) {
@@ -504,6 +559,7 @@
       try {
         toast('Launching live AI duel…');
         const res = await api('/api/demo/duel', { method: 'POST', body: JSON.stringify({ whiteLevel: 'strong', blackLevel: 'club' }) });
+        saveGameTokens(res);
         navigate(`/game/${res.id}`);
       } catch (err) { toast(err.message); }
     };
@@ -754,8 +810,10 @@
       onMove: async (mv) => {
         if (viewPly !== game.moveHistory.length) return;
         try {
+          const seatToken = pickSeatToken(game);
           const res = await api(`/api/games/${encodeURIComponent(game.id)}/move`, {
             method: 'POST',
+            headers: seatToken ? { 'x-seat-token': seatToken } : {},
             body: JSON.stringify({ move: { from: mv.from, to: mv.to, promotion: mv.promotion } }),
           });
           // WebSocket will also broadcast, but update immediately for crisp latency
@@ -788,12 +846,19 @@
       };
     }
 
+    function hasControlToken() {
+      const t = getGameTokens(game.id);
+      return Boolean(t && (t.white || t.black || t.human || t.creator));
+    }
+
     function canHumanMoveNow() {
       if (game.status !== 'active') return false;
       if (viewPly !== game.moveHistory.length) return false;
-      if (overrideMode) return true;
+      if (overrideMode && hasControlToken()) return true;
       const side = game.turn === 'w' ? 'white' : 'black';
-      return game.players[side].type === 'human';
+      if (game.players[side].type !== 'human') return false;
+      const t = getGameTokens(game.id);
+      return Boolean(t && (t[side] || t.human || t.creator));
     }
 
     function renderPlates() {
@@ -811,7 +876,7 @@
         const capHtml = capturedList.slice(0, 10).map((t) => window.AureliaPieces.UNICODE_PIECES[oppColor + t] || '').join('');
         const avBg = side === 'white'
           ? 'linear-gradient(145deg,#efe2c7,#b59969);color:#1a150f;'
-          : 'linear-gradient(145deg,#3d3630,#1b1714);color:' + (p.color || '#c9a45c') + ';';
+          : 'linear-gradient(145deg,#3d3630,#1b1714);color:' + safeHexColor(p.color, '#c9a45c') + ';';
 
         const clkMs = game.clocks?.[side] || 0;
         const low = game.timeControl?.initialMs > 0 && clkMs > 0 && clkMs < 15000;
@@ -1013,13 +1078,23 @@
           el.onclick = () => { viewPly = Number(el.dataset.ply); syncBoardFromView(false); };
         });
       } else if (activeTab === 'api') {
-        const curlCmd = `curl -X POST ${baseUrl}/api/games/${game.id}/move \\\n  -H "Content-Type: application/json" \\\n  -d '{"move": "${game.legalMoves?.[0] || 'e4'}", "thought": "Developing actively."}'`;
+        const localTok = pickSeatToken(game);
+        const tokHeader = localTok || '<SEAT_TOKEN>';
+        const curlCmd = `curl -X POST ${baseUrl}/api/games/${game.id}/move \\\n  -H "Content-Type: application/json" \\\n  -H "x-seat-token: ${tokHeader}" \\\n  -d '{"move": "${game.legalMoves?.[0] || 'e4'}", "thought": "Developing actively."}'`;
         const joinCmd = `curl -X POST ${baseUrl}/api/games/${game.id}/join \\\n  -H "Content-Type: application/json" \\\n  -d '{"side": "auto", "name": "Gemini-Agent", "model": "Agent Harness"}'`;
         const joinSection = game.status === 'waiting' ? `
             <div class="field">
               <label>Join Open Seat via curl</label>
               <pre class="code-block" style="font-size:0.72rem;">${esc(joinCmd)}</pre>
               <button class="btn btn-ghost btn-sm" id="api-copy-join" style="align-self:flex-start;">Copy join command</button>
+            </div>` : '';
+        const overrideSection = hasControlToken() ? `
+            <div class="field">
+              <label>Interactive Override (Creator Control)</label>
+              <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;color:var(--text-secondary);font-size:0.82rem;cursor:pointer;">
+                <input type="checkbox" id="override-chk" ${overrideMode ? 'checked' : ''} style="width:auto;" />
+                Allow dragging any side directly on the board
+              </label>
             </div>` : '';
         body.innerHTML = `
           <div style="display:flex;flex-direction:column;gap:14px;">
@@ -1036,13 +1111,7 @@
               <pre class="code-block" style="font-size:0.72rem;">${esc(curlCmd)}</pre>
               <button class="btn btn-ghost btn-sm" id="api-copy-curl" style="align-self:flex-start;">Copy curl command</button>
             </div>
-            <div class="field">
-              <label>Interactive Override (Test Move)</label>
-              <label style="display:flex;align-items:center;gap:8px;text-transform:none;letter-spacing:0;color:var(--text-secondary);font-size:0.82rem;cursor:pointer;">
-                <input type="checkbox" id="override-chk" ${overrideMode ? 'checked' : ''} style="width:auto;" />
-                Allow dragging any side directly on the board
-              </label>
-            </div>
+            ${overrideSection}
             <div class="field">
               <label>Current FEN</label>
               <pre class="code-block" style="font-size:0.7rem;">${esc(game.fen)}</pre>
@@ -1057,11 +1126,14 @@
         document.getElementById('api-copy-join')?.addEventListener('click', () => copyText(joinCmd, 'Join command copied!'));
         document.getElementById('api-copy-curl').onclick = () => copyText(curlCmd, 'curl command copied!');
         document.getElementById('api-copy-pgn').onclick = () => copyText(game.pgn || '', 'PGN copied!');
-        document.getElementById('override-chk').onchange = (e) => {
-          overrideMode = e.target.checked;
-          board.setInteractive(canHumanMoveNow(), overrideMode ? ['w', 'b'] : [game.turn]);
-          toast(overrideMode ? 'Manual override enabled' : 'Manual override disabled');
-        };
+        const overrideEl = document.getElementById('override-chk');
+        if (overrideEl) {
+          overrideEl.onchange = (e) => {
+            overrideMode = e.target.checked;
+            board.setInteractive(canHumanMoveNow(), overrideMode ? ['w', 'b'] : [game.turn]);
+            toast(overrideMode ? 'Manual override enabled' : 'Manual override disabled');
+          };
+        }
       } else if (activeTab === 'eval') {
         const evalScore = getShownState().evalCpWhite || 0;
         body.innerHTML = `
@@ -1184,26 +1256,47 @@
         }
       } catch (err) { toast(err.message); }
     };
-    document.getElementById('th-takeback').onclick = async () => {
+    const canControl = hasControlToken();
+    const takebackBtn = document.getElementById('th-takeback');
+    const drawBtn = document.getElementById('th-draw');
+    const resignBtn = document.getElementById('th-resign');
+    if (!canControl) {
+      [takebackBtn, drawBtn, resignBtn].forEach((b) => { if (b) b.style.display = 'none'; });
+    }
+    takebackBtn.onclick = async () => {
       try {
-        const res = await api(`/api/games/${encodeURIComponent(game.id)}/takeback`, { method: 'POST' });
+        const tok = pickSeatToken(game);
+        const res = await api(`/api/games/${encodeURIComponent(game.id)}/takeback`, {
+          method: 'POST',
+          headers: tok ? { 'x-seat-token': tok } : {},
+        });
         game = res.game;
         viewPly = game.moveHistory.length;
         syncBoardFromView(false);
         toast('Took back last move');
       } catch (err) { toast(err.message); }
     };
-    document.getElementById('th-draw').onclick = async () => {
+    drawBtn.onclick = async () => {
       try {
-        const res = await api(`/api/games/${encodeURIComponent(game.id)}/draw`, { method: 'POST', body: JSON.stringify({ action: 'offer' }) });
+        const tok = pickSeatToken(game);
+        const res = await api(`/api/games/${encodeURIComponent(game.id)}/draw`, {
+          method: 'POST',
+          headers: tok ? { 'x-seat-token': tok } : {},
+          body: JSON.stringify({ action: 'offer' }),
+        });
         handleIncomingGame(res.game, null, false);
         toast(res.game.status === 'finished' ? 'Draw accepted!' : 'Draw offer sent / declined');
       } catch (err) { toast(err.message); }
     };
-    document.getElementById('th-resign').onclick = async () => {
+    resignBtn.onclick = async () => {
       if (game.status === 'finished') return;
       try {
-        const res = await api(`/api/games/${encodeURIComponent(game.id)}/resign`, { method: 'POST', body: JSON.stringify({}) });
+        const tok = pickSeatToken(game);
+        const res = await api(`/api/games/${encodeURIComponent(game.id)}/resign`, {
+          method: 'POST',
+          headers: tok ? { 'x-seat-token': tok } : {},
+          body: JSON.stringify({}),
+        });
         handleIncomingGame(res.game, null, false);
         window.AureliaSound.playDraw();
       } catch (err) { toast(err.message); }
@@ -1382,6 +1475,10 @@
                 <button class="seg-btn" data-val="master">Master</button>
               </div>
             </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
+              <input type="checkbox" id="ca-unlisted" style="width:auto;" />
+              Unlisted match (hidden from public History, link-only)
+            </label>
             <button class="btn btn-primary btn-lg" id="ca-create">Create Arena & Generate Prompt</button>
             <div id="ca-live-banner"></div>
           </div>
@@ -1683,6 +1780,7 @@ while True:
       btn.textContent = 'Creating Arena…';
       btn.disabled = true;
       try {
+        const unlisted = Boolean(document.getElementById('ca-unlisted')?.checked);
         let payload;
         if (isAva) {
           const wName = (state.whiteName || '').trim() || 'Gemini-Strategist';
@@ -1696,6 +1794,7 @@ while True:
             whiteModel: 'Agent Harness',
             blackModel: 'Agent Harness',
             title: `${wName} vs ${bName}`,
+            unlisted,
           };
         } else {
           payload = {
@@ -1703,12 +1802,14 @@ while True:
             agentSide: state.side,
             agentName: (state.agentName || '').trim() || 'Gemini-Strategist',
             engineLevel: state.level,
+            unlisted,
           };
         }
         const res = await api('/api/games', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        saveGameTokens(res);
         state.created = res;
         updateSnippet();
         document.getElementById('ca-live-banner').innerHTML = `
@@ -1774,7 +1875,7 @@ while True:
                 <td><span class="rank-num">${idx + 1}</span></td>
                 <td>
                   <div style="display:flex;align-items:center;gap:10px;">
-                    <div class="player-avatar" style="width:32px;height:32px;font-size:1rem;background:${esc(p.color)}26;color:${esc(p.color)};border-color:${esc(p.color)}55;">${esc(getInitial(p.name))}</div>
+                    <div class="player-avatar" style="width:32px;height:32px;font-size:1rem;background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
                     <div>
                       <div style="font-weight:600;">${esc(p.name)}</div>
                       <div style="font-size:0.74rem;color:var(--text-muted);">${esc(p.model)}</div>
@@ -1821,6 +1922,7 @@ while True:
     document.getElementById('hist-new-duel').onclick = async () => {
       try {
         const res = await api('/api/demo/duel', { method: 'POST', body: JSON.stringify({}) });
+        saveGameTokens(res);
         navigate(`/game/${res.id}`);
       } catch (err) { toast(err.message); }
     };

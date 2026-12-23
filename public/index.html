@@ -10,7 +10,7 @@
   <!-- Editorial & Monospace Typography (trimmed weights, non-blocking) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" as="style" onload="this.onload=null;this.rel='stylesheet'" />
+  <link id="google-fonts-css" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" /></noscript>
 
   <link rel="stylesheet" href="/styles.css" />
@@ -50,11 +50,7 @@
   <div id="modal-root"></div>
   <div class="toast-container" id="toasts"></div>
 
-  <script type="module">
-    import { Chess } from '/vendor/chess.js';
-    window.Chess = Chess;
-    window.dispatchEvent(new Event('chess-ready'));
-  </script>
+  <script type="module" src="/js/boot.js"></script>
   <script defer src="/js/pieces.js"></script>
   <script defer src="/js/sound.js"></script>
   <script defer src="/js/board.js"></script>

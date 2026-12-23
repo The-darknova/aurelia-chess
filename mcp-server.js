@@ -95,7 +95,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       required: ['gameId'],
-      properties: { gameId: { type: 'string' }, side: { type: 'string', enum: ['white', 'black'] } },
+      properties: { gameId: { type: 'string' }, side: { type: 'string', enum: ['white', 'black'] }, token: { type: 'string' } },
     },
   },
   {
@@ -104,7 +104,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       required: ['gameId'],
-      properties: { gameId: { type: 'string' }, side: { type: 'string', enum: ['white', 'black'] } },
+      properties: { gameId: { type: 'string' }, side: { type: 'string', enum: ['white', 'black'] }, token: { type: 'string' } },
     },
   },
   {
@@ -154,11 +154,23 @@ async function callTool(name, args = {}) {
         body: JSON.stringify({ move: args.move, thought: args.thought, confidence: args.confidence, token: args.token }),
       });
     case 'chess_offer_draw':
-      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/draw`, { method: 'POST', body: JSON.stringify({ action: 'offer', side: args.side }) });
+      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/draw`, {
+        method: 'POST',
+        headers: args.token ? { 'x-seat-token': args.token } : {},
+        body: JSON.stringify({ action: 'offer', side: args.side, token: args.token }),
+      });
     case 'chess_accept_draw':
-      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/draw`, { method: 'POST', body: JSON.stringify({ action: 'accept', side: args.side }) });
+      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/draw`, {
+        method: 'POST',
+        headers: args.token ? { 'x-seat-token': args.token } : {},
+        body: JSON.stringify({ action: 'accept', side: args.side, token: args.token }),
+      });
     case 'chess_resign':
-      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/resign`, { method: 'POST', body: JSON.stringify({ side: args.side, token: args.token }) });
+      return apiFetch(`/api/games/${encodeURIComponent(args.gameId)}/resign`, {
+        method: 'POST',
+        headers: args.token ? { 'x-seat-token': args.token } : {},
+        body: JSON.stringify({ side: args.side, token: args.token }),
+      });
     case 'chess_leaderboard':
       return apiFetch('/api/leaderboard');
     default:

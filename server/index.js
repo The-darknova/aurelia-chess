@@ -10,8 +10,18 @@ const cors = require('cors');
 const { WebSocketServer } = require('ws');
 const { Chess } = require('chess.js');
 
-const { Store } = require('./store');
+const { Store, makeToken } = require('./store');
 const { EnginePool } = require('./engine-pool');
+const {
+  securityHeaders,
+  tokensEqual,
+  sanitizeText,
+  sanitizeHexColor,
+  sanitizeAnnotations,
+  getClientIp,
+  getSafeBaseUrl,
+  createRateLimiter,
+} = require('./security');
 const {
   LEVELS,
   evaluateWhite,
@@ -26,6 +36,12 @@ const { buildAgentsMarkdown, buildOpenApiSpec } = require('./docs');
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+const MAX_CONCURRENT_DEMOS = Number(process.env.MAX_CONCURRENT_DEMOS || 8);
+const MAX_WS_PER_IP = Number(process.env.MAX_WS_PER_IP || 20);
+const MAX_WS_GLOBAL = Number(process.env.MAX_WS_GLOBAL || 500);
+const MAX_SSE_PER_IP = Number(process.env.MAX_SSE_PER_IP || 10);
+const MAX_WAIT_PER_IP = Number(process.env.MAX_WAIT_PER_IP || 20);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -94,8 +110,19 @@ function sendCachedStatic(req, res, asset) {
 }
 
 const app = express();
+app.disable('x-powered-by');
+if (TRUST_PROXY) app.set('trust proxy', 1);
+app.use(securityHeaders);
 app.use(cors());
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '32kb' }));
+
+// Per-IP rate limiters (tunable via env for stress benchmarks)
+const rlCreate = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_CREATE || 25), message: 'Too many games created; slow down.' });
+const rlDuel = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_DUEL || 6), message: 'Too many demo duels started; slow down.' });
+const rlHint = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_HINT || 20), message: 'Too many engine hint requests; slow down.' });
+const rlMove = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_MOVE || 240), message: 'Too many moves submitted; slow down.' });
+const rlMutate = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_MUTATE || 40), message: 'Too many match control requests; slow down.' });
+const rlRead = createRateLimiter({ windowMs: 60_000, max: Number(process.env.RL_READ || 600), message: 'Too many API requests; slow down.' });
 
 // Lightweight response-time header + fast Brotli/Gzip API compression
 const COMPRESSIBLE_RE = /^(application\/(json|javascript)|text\/(html|css|plain|markdown|javascript))/i;
@@ -157,10 +184,29 @@ app.use((req, res, next) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 16 * 1024 });
 const store = new Store();
 const enginePool = new EnginePool();
 enginePool.warmup(2); // Keep 2 lightweight workers warm for zero cold-start latency
+
+// Prune old finished/abandoned games on startup and hourly to bound SQLite growth
+try { store.pruneOldGames(); } catch (_) {}
+const pruneInterval = setInterval(() => {
+  try { store.pruneOldGames(); } catch (_) {}
+}, 3600_000);
+if (pruneInterval.unref) pruneInterval.unref();
+
+const wsIpCounts = new Map();
+const sseIpCounts = new Map();
+const waitIpCounts = new Map();
+function bumpIpCount(map, ip, delta) {
+  const next = (map.get(ip) || 0) + delta;
+  if (next <= 0) map.delete(ip);
+  else map.set(ip, next);
+  return next;
+}
 
 // Bounded response cache for hot read endpoints (invalidated when game.updatedAtMs / moveCount changes)
 const RESP_CACHE_MAX = 128;
@@ -268,9 +314,55 @@ const TIME_CONTROLS = {
 };
 
 function getBaseUrl(req) {
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  const host = req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`;
-  return `${proto}://${host}`;
+  return getSafeBaseUrl(req, PORT, TRUST_PROXY);
+}
+
+function extractToken(req) {
+  return (
+    req.headers['x-seat-token'] ||
+    req.headers['x-game-token'] ||
+    (req.body && typeof req.body.token === 'string' ? req.body.token : null) ||
+    null
+  );
+}
+
+function isAdminRequest(req) {
+  const adminKey = process.env.ADMIN_API_KEY;
+  if (!adminKey) return false;
+  return tokensEqual(String(req.headers['x-admin-key'] || ''), adminKey);
+}
+
+function matchGameToken(game, token) {
+  if (!token || typeof token !== 'string') return null;
+  if (game.players.white.token && tokensEqual(token, game.players.white.token)) return 'white';
+  if (game.players.black.token && tokensEqual(token, game.players.black.token)) return 'black';
+  if (game.creatorToken && tokensEqual(token, game.creatorToken)) return 'creator';
+  return null;
+}
+
+function authorizeMove(game, token, isAdmin = false) {
+  const activeSide = game.turn === 'w' ? 'white' : 'black';
+  const otherSide = activeSide === 'white' ? 'black' : 'white';
+  const activeSeat = game.players[activeSide];
+  if (isAdmin) return { ok: true };
+
+  if (activeSeat.type === 'engine') {
+    if (token && game.creatorToken && tokensEqual(token, game.creatorToken)) return { ok: true };
+    return { ok: false, status: 409, error: 'Engine turn in progress', turn: activeSide };
+  }
+
+  if (activeSeat.token) {
+    if (!token) {
+      return { ok: false, status: 401, error: 'Seat token required (pass x-seat-token header or token field)' };
+    }
+    if (tokensEqual(token, activeSeat.token)) return { ok: true };
+    if (game.creatorToken && tokensEqual(token, game.creatorToken)) return { ok: true };
+    if (game.players[otherSide].token && tokensEqual(token, game.players[otherSide].token)) {
+      return { ok: false, status: 409, error: `Not your turn. Currently ${activeSide} to move.`, turn: activeSide };
+    }
+    return { ok: false, status: 403, error: 'Invalid seat token' };
+  }
+  return { ok: true };
 }
 
 function getEffectiveClocks(game) {
@@ -592,7 +684,7 @@ function applyGameMove(game, moveInput, meta = {}) {
     };
     broadcast(game.id, 'game:move', { move: entry, patch });
   }
-  if (hasSubscribers(game.id, 'lobby:update')) {
+  if (!game.unlisted && hasSubscribers(game.id, 'lobby:update')) {
     broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
   }
   notifyWaiters(game);
@@ -692,61 +784,72 @@ app.get('/api/openapi.json', (req, res) => {
 });
 
 // ---------- Game CRUD ----------
-app.get('/api/games', (req, res) => {
-  const statusFilter = req.query.status || null;
+app.get('/api/games', rlRead, (req, res) => {
+  const statusFilter = ['active', 'waiting', 'finished'].includes(req.query.status) ? req.query.status : null;
   const games = store.listGames(60, statusFilter);
   res.json({ games: games.map(summarizeGame) });
 });
 
-app.post('/api/games', (req, res) => {
+app.post('/api/games', rlCreate, (req, res) => {
   const body = req.body || {};
-  const mode = body.mode || 'agent_vs_engine';
+  const mode = ['agent_vs_engine', 'agent_vs_agent', 'human_vs_engine', 'human_vs_agent', 'demo'].includes(body.mode)
+    ? body.mode
+    : 'agent_vs_engine';
+  if (mode === 'demo' && store.countActiveByMode('demo') >= MAX_CONCURRENT_DEMOS) {
+    return res.status(429).json({ error: 'Maximum concurrent demo duels reached; try again shortly.' });
+  }
   const engineLevel = LEVELS[body.engineLevel] ? body.engineLevel : 'club';
   const tc = TIME_CONTROLS[body.timeControl] || TIME_CONTROLS.unlimited;
 
-  let agentSide = body.agentSide || 'white';
+  let agentSide = ['white', 'black', 'random'].includes(body.agentSide) ? body.agentSide : 'white';
   if (agentSide === 'random') {
     agentSide = Math.random() < 0.5 ? 'white' : 'black';
   }
   const oppSide = agentSide === 'white' ? 'black' : 'white';
 
-  const agentName = body.agentName || 'External Agent';
-  const agentModel = body.agentModel || 'REST / MCP Client';
-  const humanName = body.humanName || 'You';
+  const agentName = sanitizeText(body.agentName, 40, 'External Agent');
+  const agentModel = sanitizeText(body.agentModel, 48, 'REST / MCP Client');
+  const humanName = sanitizeText(body.humanName, 40, 'You');
   const engineLabel = `Aurelia ${LEVELS[engineLevel].label}`;
+  const unlisted = Boolean(body.unlisted);
 
   const seatCfg = { white: {}, black: {} };
+  let humanSide = null;
 
   if (mode === 'human_vs_engine') {
     const hSide = body.humanSide === 'black' ? 'black' : body.humanSide === 'random' ? (Math.random() < 0.5 ? 'white' : 'black') : 'white';
     const eSide = hSide === 'white' ? 'black' : 'white';
+    humanSide = hSide;
     seatCfg[hSide] = { name: humanName, type: 'human', model: 'Human Player', color: '#c9a45c', joined: true };
     seatCfg[eSide] = { name: engineLabel, type: 'engine', model: `AlphaBeta d${LEVELS[engineLevel].depth} (${LEVELS[engineLevel].elo})`, color: '#8fa998', joined: true, level: engineLevel };
   } else if (mode === 'human_vs_agent') {
+    humanSide = oppSide;
     seatCfg[oppSide] = { name: humanName, type: 'human', model: 'Human Player', color: '#8fa998', joined: true };
     seatCfg[agentSide] = { name: agentName, type: 'agent', model: agentModel, color: '#c9a45c', joined: false, openHarness: true };
   } else if (mode === 'agent_vs_agent') {
+    const hasWhiteName = Boolean(sanitizeText(body.whiteName, 40, ''));
+    const hasBlackName = Boolean(sanitizeText(body.blackName, 40, ''));
     seatCfg.white = {
-      name: body.whiteName || 'White Agent Seat',
+      name: sanitizeText(body.whiteName, 40, 'White Agent Seat'),
       type: 'agent',
-      model: body.whiteModel || 'Open Seat',
-      color: '#c9a45c',
-      joined: Boolean(body.whiteName),
+      model: sanitizeText(body.whiteModel, 48, 'Open Seat'),
+      color: sanitizeHexColor(body.whiteColor, '#c9a45c'),
+      joined: hasWhiteName,
       openHarness: true,
     };
     seatCfg.black = {
-      name: body.blackName || 'Black Agent Seat',
+      name: sanitizeText(body.blackName, 40, 'Black Agent Seat'),
       type: 'agent',
-      model: body.blackModel || 'Open Seat',
-      color: '#c97b63',
-      joined: Boolean(body.blackName),
+      model: sanitizeText(body.blackModel, 48, 'Open Seat'),
+      color: sanitizeHexColor(body.blackColor, '#c97b63'),
+      joined: hasBlackName,
       openHarness: true,
     };
   } else if (mode === 'demo') {
-    const wLevel = body.whiteLevel || 'strong';
-    const bLevel = body.blackLevel || 'club';
-    seatCfg.white = { name: body.whiteName || 'Solstice-4', type: 'engine', model: `Aurelia ${LEVELS[wLevel].label}`, color: '#c9a45c', joined: true, level: wLevel };
-    seatCfg.black = { name: body.blackName || 'Nocturne-9', type: 'engine', model: `Aurelia ${LEVELS[bLevel].label}`, color: '#7b93b8', joined: true, level: bLevel };
+    const wLevel = LEVELS[body.whiteLevel] ? body.whiteLevel : 'strong';
+    const bLevel = LEVELS[body.blackLevel] ? body.blackLevel : 'club';
+    seatCfg.white = { name: sanitizeText(body.whiteName, 40, 'Solstice-4'), type: 'engine', model: `Aurelia ${LEVELS[wLevel].label}`, color: '#c9a45c', joined: true, level: wLevel };
+    seatCfg.black = { name: sanitizeText(body.blackName, 40, 'Nocturne-9'), type: 'engine', model: `Aurelia ${LEVELS[bLevel].label}`, color: '#7b93b8', joined: true, level: bLevel };
   } else {
     // agent_vs_engine (default)
     seatCfg[agentSide] = { name: agentName, type: 'agent', model: agentModel, color: '#c9a45c', joined: true, openHarness: true };
@@ -754,12 +857,13 @@ app.post('/api/games', (req, res) => {
   }
 
   const game = store.createGame({
-    title: body.title || `${seatCfg.white.name} vs ${seatCfg.black.name}`,
+    title: sanitizeText(body.title, 80, `${seatCfg.white.name} vs ${seatCfg.black.name}`),
     mode,
     engineLevel,
     timeControl: tc,
     white: seatCfg.white,
     black: seatCfg.black,
+    unlisted,
   });
 
   // Keep engine level metadata per side if set
@@ -769,9 +873,14 @@ app.post('/api/games', (req, res) => {
 
   const baseUrl = getBaseUrl(req);
   const watchUrl = `${baseUrl}/game/${game.id}`;
-  const agentSeatToken = game.players[agentSide]?.token || game.players.white?.token || game.players.black?.token || null;
+  const agentSeatToken = mode === 'human_vs_engine'
+    ? null
+    : (game.players[agentSide]?.token || game.players.white?.token || game.players.black?.token || null);
+  const humanSeatToken = humanSide ? game.players[humanSide]?.token || null : null;
 
-  broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  if (!game.unlisted) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
   if (game.status === 'active') {
     maybeScheduleEngineMove(game);
   }
@@ -782,15 +891,19 @@ app.post('/api/games', (req, res) => {
     apiUrl: `${baseUrl}/api/games/${game.id}`,
     stateUrl: `${baseUrl}/api/games/${game.id}/state`,
     agentsDocUrl: `${baseUrl}/agents.md`,
+    unlisted: game.unlisted,
     agentSide: mode === 'human_vs_engine' ? null : agentSide,
+    humanSide,
     agentToken: agentSeatToken,
+    humanToken: humanSeatToken,
     whiteToken: game.players.white.token || null,
     blackToken: game.players.black.token || null,
+    creatorToken: game.creatorToken,
     game: buildPublicGame(game, false),
   });
 });
 
-app.get('/api/games/:id', (req, res) => {
+app.get('/api/games/:id', rlRead, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   const hasLiveClock = game.status === 'active' && game.timeControl.initialMs > 0;
@@ -799,7 +912,7 @@ app.get('/api/games/:id', (req, res) => {
   sendCachedJsonResponse(req, res, `pub:${game.id}`, ver, () => buildPublicGame(game, false));
 });
 
-app.get('/api/games/:id/state', (req, res) => {
+app.get('/api/games/:id/state', rlRead, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   const hasLiveClock = game.status === 'active' && game.timeControl.initialMs > 0;
@@ -808,16 +921,29 @@ app.get('/api/games/:id/state', (req, res) => {
   sendCachedJsonResponse(req, res, `state:${game.id}`, ver, () => buildCompactState(game));
 });
 
-app.delete('/api/games/:id', (req, res) => {
+app.delete('/api/games/:id', rlMutate, (req, res) => {
+  if (req.params.id === 'opera1858') {
+    return res.status(403).json({ error: 'Showcase game cannot be deleted' });
+  }
+  const game = store.getGame(req.params.id);
+  if (!game) return res.status(404).json({ error: 'Game not found' });
+
+  const token = extractToken(req);
+  if (!isAdminRequest(req)) {
+    if (!token) return res.status(401).json({ error: 'Creator token required to delete game (x-game-token)' });
+    if (!game.creatorToken || !tokensEqual(token, game.creatorToken)) {
+      return res.status(403).json({ error: 'Invalid creator token' });
+    }
+  }
+
   clearEngineTimer(req.params.id);
   responseCache.delete(`pub:${req.params.id}`);
   responseCache.delete(`state:${req.params.id}`);
-  const ok = store.deleteGame(req.params.id);
-  if (!ok) return res.status(404).json({ error: 'Game not found' });
+  store.deleteGame(req.params.id);
   res.json({ deleted: true });
 });
 
-app.post('/api/games/:id/join', (req, res) => {
+app.post('/api/games/:id/join', rlMutate, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   if (game.status === 'finished') return res.status(400).json({ error: 'Game already finished' });
@@ -827,19 +953,23 @@ app.post('/api/games/:id/join', (req, res) => {
   if (side === 'auto') {
     if (game.players.white.type === 'agent' && !game.players.white.joined) side = 'white';
     else if (game.players.black.type === 'agent' && !game.players.black.joined) side = 'black';
-    else side = game.turn === 'w' ? 'white' : 'black';
+    else return res.status(409).json({ error: 'No open agent seats remaining in this match' });
   }
   if (side !== 'white' && side !== 'black') return res.status(400).json({ error: 'Invalid side' });
 
   const seat = game.players[side];
-  if (body.name) seat.name = String(body.name).slice(0, 40);
-  if (body.model) seat.model = String(body.model).slice(0, 48);
-  if (body.color) seat.color = String(body.color).slice(0, 16);
+  if (seat.type !== 'agent' || seat.joined) {
+    return res.status(409).json({ error: `The ${side} seat is already occupied` });
+  }
+
+  if (body.name) seat.name = sanitizeText(body.name, 40, seat.name);
+  if (body.model) seat.model = sanitizeText(body.model, 48, seat.model);
+  if (body.color) seat.color = sanitizeHexColor(body.color, seat.color);
   seat.type = 'agent';
   seat.joined = true;
-  if (!seat.token) seat.token = 'aur_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  if (!seat.token) seat.token = makeToken();
 
-  game.title = `${game.players.white.name} vs ${game.players.black.name}`;
+  game.title = sanitizeText(`${game.players.white.name} vs ${game.players.black.name}`, 80, game.title);
   if (game.players.white.joined && game.players.black.joined) {
     game.status = 'active';
   }
@@ -849,7 +979,9 @@ app.post('/api/games/:id/join', (req, res) => {
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
-  broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  if (!game.unlisted) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
 
   res.json({
     id: game.id,
@@ -860,32 +992,23 @@ app.post('/api/games/:id/join', (req, res) => {
   });
 });
 
-app.post('/api/games/:id/move', (req, res) => {
+app.post('/api/games/:id/move', rlMove, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   if (game.status === 'finished') return res.status(400).json({ error: 'Game is already finished', result: game.result, endReason: game.endReason });
 
   const body = req.body || {};
-  const token = req.headers['x-seat-token'] || body.token || null;
-  const activeSide = game.turn === 'w' ? 'white' : 'black';
-  const activeSeat = game.players[activeSide];
-
-  // Flexible harness auth: if a token is provided, validate it against the active seat.
-  // If seat is openHarness or no token enforced from browser override, allow seamless play.
-  if (token && activeSeat.token && token !== activeSeat.token) {
-    // Allow matching the *other* seat only with clear message that it's not their turn
-    const otherSide = activeSide === 'white' ? 'black' : 'white';
-    if (game.players[otherSide].token === token) {
-      return res.status(409).json({ error: `Not your turn. Currently ${activeSide} to move.`, turn: activeSide });
-    }
-    return res.status(403).json({ error: 'Invalid seat token' });
+  const token = extractToken(req);
+  const auth = authorizeMove(game, token, isAdminRequest(req));
+  if (!auth.ok) {
+    return res.status(auth.status).json({ error: auth.error, ...(auth.turn ? { turn: auth.turn } : {}) });
   }
 
   const moveInput = body.move || (body.from && body.to ? { from: body.from, to: body.to, promotion: body.promotion } : null);
   if (!moveInput) return res.status(400).json({ error: 'Missing move field (SAN, UCI, or {from, to})' });
 
   const out = applyGameMove(game, moveInput, {
-    thought: body.thought || body.reasoning || body.comment || '',
+    thought: sanitizeText(body.thought || body.reasoning || body.comment || '', 420, ''),
     confidence: body.confidence,
     thinkTimeMs: body.thinkTimeMs,
   });
@@ -896,7 +1019,7 @@ app.post('/api/games/:id/move', (req, res) => {
   res.json(out);
 });
 
-app.post('/api/games/:id/wait', (req, res) => {
+app.post('/api/games/:id/wait', rlRead, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
 
@@ -909,6 +1032,12 @@ app.post('/api/games/:id/wait', (req, res) => {
     return res.json(buildCompactState(game));
   }
 
+  const ip = getClientIp(req);
+  if ((waitIpCounts.get(ip) || 0) >= MAX_WAIT_PER_IP) {
+    return res.status(429).json({ error: 'Too many concurrent wait requests from this IP' });
+  }
+  bumpIpCount(waitIpCounts, ip, 1);
+
   if (!turnWaiters.has(game.id)) turnWaiters.set(game.id, new Set());
   const set = turnWaiters.get(game.id);
 
@@ -916,6 +1045,7 @@ app.post('/api/games/:id/wait', (req, res) => {
   const finish = (payload) => {
     if (settled) return;
     settled = true;
+    bumpIpCount(waitIpCounts, ip, -1);
     res.json(payload);
   };
 
@@ -930,25 +1060,35 @@ app.post('/api/games/:id/wait', (req, res) => {
   set.add(waiter);
 
   req.on('close', () => {
+    if (!settled) {
+      settled = true;
+      bumpIpCount(waitIpCounts, ip, -1);
+    }
     clearTimeout(waiter.timer);
     set.delete(waiter);
   });
 });
 
-app.post('/api/games/:id/resign', (req, res) => {
+app.post('/api/games/:id/resign', rlMutate, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   if (game.status === 'finished') return res.status(400).json({ error: 'Game already finished' });
 
-  clearEngineTimer(game.id);
   const body = req.body || {};
-  const token = req.headers['x-seat-token'] || body.token || null;
-  let side = body.side;
-  if (!side && token) {
-    if (game.players.white.token === token) side = 'white';
-    else if (game.players.black.token === token) side = 'black';
+  const token = extractToken(req);
+  const admin = isAdminRequest(req);
+  const role = matchGameToken(game, token);
+  if (!admin && !role) {
+    return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required to resign' });
   }
-  if (!side) side = game.turn === 'w' ? 'white' : 'black';
+
+  clearEngineTimer(game.id);
+  let side;
+  if (role === 'white' || role === 'black') {
+    side = role; // Seat holders can only resign their own seat
+  } else {
+    side = body.side === 'white' || body.side === 'black' ? body.side : (game.turn === 'w' ? 'white' : 'black');
+  }
 
   const winner = side === 'white' ? 'black' : 'white';
   game.status = 'finished';
@@ -966,18 +1106,26 @@ app.post('/api/games/:id/resign', (req, res) => {
   res.json({ game: pub });
 });
 
-app.post('/api/games/:id/draw', (req, res) => {
+app.post('/api/games/:id/draw', rlMutate, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   if (game.status === 'finished') return res.status(400).json({ error: 'Game already finished' });
 
   const body = req.body || {};
+  const token = extractToken(req);
+  const admin = isAdminRequest(req);
+  const role = matchGameToken(game, token);
+  if (!admin && !role) {
+    return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required for draw actions' });
+  }
+
   const action = body.action || 'offer';
-  const side = body.side || (game.turn === 'w' ? 'white' : 'black');
+  const side = (role === 'white' || role === 'black')
+    ? role
+    : (body.side === 'white' || body.side === 'black' ? body.side : (game.turn === 'w' ? 'white' : 'black'));
 
   if (action === 'offer') {
     game.drawOffer = side;
-    // Engine accepts draws when position is dead equal or worse
     const opp = side === 'white' ? 'black' : 'white';
     if (game.players[opp].type === 'engine') {
       const ev = evaluateWhite(new Chess(game.fen));
@@ -1016,7 +1164,7 @@ app.post('/api/games/:id/draw', (req, res) => {
   res.json({ game: pub });
 });
 
-app.post('/api/games/:id/hint', async (req, res) => {
+app.post('/api/games/:id/hint', rlHint, async (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   try {
@@ -1027,10 +1175,17 @@ app.post('/api/games/:id/hint', async (req, res) => {
   }
 });
 
-app.post('/api/games/:id/takeback', (req, res) => {
+app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
   if (game.moveHistory.length === 0) return res.status(400).json({ error: 'No moves to take back' });
+
+  const token = extractToken(req);
+  const admin = isAdminRequest(req);
+  const role = matchGameToken(game, token);
+  if (!admin && !role) {
+    return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required for takeback' });
+  }
   clearEngineTimer(game.id);
 
   // If playing vs engine, pop 2 plies if possible so it's human's turn again
@@ -1059,12 +1214,15 @@ app.post('/api/games/:id/takeback', (req, res) => {
   res.json({ game: pub });
 });
 
-app.get('/api/leaderboard', (_req, res) => {
+app.get('/api/leaderboard', rlRead, (_req, res) => {
   res.json({ leaderboard: store.getLeaderboard() });
 });
 
 // Trigger a live API-driven demo duel directly from the UI!
-app.post('/api/demo/duel', (req, res) => {
+app.post('/api/demo/duel', rlDuel, (req, res) => {
+  if (store.countActiveByMode('demo') >= MAX_CONCURRENT_DEMOS) {
+    return res.status(429).json({ error: 'Maximum concurrent demo duels reached; try again shortly.' });
+  }
   const body = req.body || {};
   const wLevel = LEVELS[body.whiteLevel] ? body.whiteLevel : 'strong';
   const bLevel = LEVELS[body.blackLevel] ? body.blackLevel : 'club';
@@ -1090,6 +1248,7 @@ app.post('/api/demo/duel', (req, res) => {
   res.status(201).json({
     id: game.id,
     watchUrl: `${getBaseUrl(req)}/game/${game.id}`,
+    creatorToken: game.creatorToken,
     game: buildPublicGame(game, false),
   });
 });
@@ -1099,6 +1258,12 @@ app.get('/api/games/:id/events', (req, res) => {
   const gameId = req.params.id;
   const game = store.getGame(gameId);
   if (!game) return res.status(404).json({ error: 'Game not found' });
+
+  const ip = getClientIp(req);
+  if ((sseIpCounts.get(ip) || 0) >= MAX_SSE_PER_IP) {
+    return res.status(429).json({ error: 'Too many SSE connections from this IP' });
+  }
+  bumpIpCount(sseIpCounts, ip, 1);
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1117,11 +1282,47 @@ app.get('/api/games/:id/events', (req, res) => {
   req.on('close', () => {
     clearInterval(keepAlive);
     sseClients.get(gameId)?.delete(res);
+    bumpIpCount(sseIpCounts, ip, -1);
   });
 });
 
 // ---------- WebSocket Server ----------
+const configuredOrigin = (() => {
+  const raw = (process.env.PUBLIC_BASE_URL || '').trim();
+  if (!raw) return null;
+  try { return new URL(raw).origin; } catch (_) { return null; }
+})();
+
+const wsHeartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws._isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws._isAlive = false;
+    try { ws.ping(); } catch (_) {}
+  }
+}, 30_000);
+if (wsHeartbeat.unref) wsHeartbeat.unref();
+
 wss.on('connection', (ws, req) => {
+  // Optional origin enforcement for browser clients when PUBLIC_BASE_URL is configured
+  const origin = req.headers.origin;
+  if (configuredOrigin && origin && origin !== configuredOrigin) {
+    ws.close(1008, 'Forbidden origin');
+    return;
+  }
+
+  const ip = String((TRUST_PROXY && req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null) || req.socket?.remoteAddress || 'unknown');
+  if (wss.clients.size > MAX_WS_GLOBAL || (wsIpCounts.get(ip) || 0) >= MAX_WS_PER_IP) {
+    ws.close(1013, 'Too many connections');
+    return;
+  }
+  bumpIpCount(wsIpCounts, ip, 1);
+  ws._isAlive = true;
+  ws.on('pong', () => { ws._isAlive = true; });
+  ws.on('close', () => { bumpIpCount(wsIpCounts, ip, -1); });
+
   const url = new URL(req.url || '/', `http://localhost:${PORT}`);
   const gameId = url.searchParams.get('gameId');
   ws._gameId = gameId || null;
@@ -1136,24 +1337,27 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
-      if (msg.type === 'subscribe' && msg.gameId) {
+      if (msg.type === 'subscribe' && typeof msg.gameId === 'string') {
         ws._gameId = msg.gameId;
         const game = store.getGame(msg.gameId);
         if (game) {
           ws.send(JSON.stringify({ event: 'game:init', gameId: msg.gameId, payload: buildPublicGame(game, false) }));
         }
-      } else if (msg.type === 'move' && msg.gameId) {
+      } else if (msg.type === 'move' && typeof msg.gameId === 'string') {
         const game = store.getGame(msg.gameId);
         if (!game) return ws.send(JSON.stringify({ event: 'error', error: 'Game not found' }));
+        if (game.status === 'finished') return ws.send(JSON.stringify({ event: 'error', error: 'Game is already finished' }));
+        const auth = authorizeMove(game, typeof msg.token === 'string' ? msg.token : null, false);
+        if (!auth.ok) return ws.send(JSON.stringify({ event: 'error', status: auth.status, error: auth.error }));
         const out = applyGameMove(game, msg.move, {
-          thought: msg.thought || '',
+          thought: sanitizeText(msg.thought || '', 420, ''),
           confidence: msg.confidence,
           thinkTimeMs: msg.thinkTimeMs,
         });
         if (out.error) ws.send(JSON.stringify({ event: 'error', error: out.error, legalMoves: out.legalMoves }));
-      } else if (msg.type === 'annotate' && msg.gameId) {
-        // Broadcast spectator arrows/circles in real time
-        broadcast(msg.gameId, 'board:annotate', { annotations: msg.annotations || [] });
+      } else if (msg.type === 'annotate' && typeof msg.gameId === 'string') {
+        const clean = sanitizeAnnotations(msg.annotations);
+        broadcast(msg.gameId, 'board:annotate', { annotations: clean });
       }
     } catch (_) {}
   });
@@ -1192,8 +1396,21 @@ app.use((req, res, next) => {
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
+// Clean JSON error handler (prevents Express HTML stack trace leaks on 400/413)
+app.use((err, _req, res, _next) => {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload too large (max 32KB)' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  res.status(err?.status || 500).json({ error: 'Internal server error' });
+});
+
 function gracefulShutdown(sig) {
   console.log(`\n  ✦  Received ${sig}, flushing store…`);
+  clearInterval(wsHeartbeat);
+  clearInterval(pruneInterval);
   store.close();
   for (const id of engineTimers.keys()) clearEngineTimer(id);
   enginePool.shutdown().catch(() => {});

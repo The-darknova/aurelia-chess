@@ -30,6 +30,7 @@ const comparePath = compareIdx !== -1 ? args[compareIdx + 1] : null;
 const STATIC_ASSETS = [
   '/',
   '/styles.css',
+  '/js/boot.js',
   '/js/pieces.js',
   '/js/sound.js',
   '/js/board.js',
@@ -165,6 +166,11 @@ async function runBenchmark() {
       HOST: '127.0.0.1',
       NODE_ENV: 'production',
       AURELIA_DATA_DIR: tmpDir,
+      RL_READ: '10000',
+      RL_CREATE: '1000',
+      RL_MOVE: '10000',
+      RL_HINT: '1000',
+      RL_MUTATE: '1000',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -248,7 +254,7 @@ async function runBenchmark() {
         },
       });
       const data = JSON.parse(r.body.toString('utf8'));
-      gameIds.push({ id: data.id, whiteToken: data.whiteToken, blackToken: data.blackToken });
+      gameIds.push({ id: data.id, whiteToken: data.whiteToken, blackToken: data.blackToken, creatorToken: data.creatorToken });
     }
 
     const moveLatencies = [];
@@ -346,7 +352,12 @@ async function runBenchmark() {
 
     // Clean up test games we created if AURELIA_DATA_DIR wasn't honored
     for (const g of gameIds) {
-      await httpRequest(`/api/games/${g.id}`, { agent, method: 'DELETE', acceptEncoding: 'identity' }).catch(() => {});
+      await httpRequest(`/api/games/${g.id}`, {
+        agent,
+        method: 'DELETE',
+        acceptEncoding: 'identity',
+        headers: g.creatorToken ? { 'x-game-token': g.creatorToken } : {},
+      }).catch(() => {});
     }
 
     return results;

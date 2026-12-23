@@ -175,7 +175,9 @@ class Store {
         draw_offer TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        updated_at_ms INTEGER NOT NULL
+        updated_at_ms INTEGER NOT NULL,
+        creator_token TEXT,
+        unlisted INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS moves (
@@ -203,6 +205,15 @@ class Store {
       CREATE INDEX IF NOT EXISTS idx_games_status_updated ON games (status, updated_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_leaderboard_elo ON leaderboard (elo DESC);
     `);
+
+    // Idempotent column migrations for existing aurelia.db databases
+    const cols = new Set(this.db.prepare('PRAGMA table_info(games)').all().map((c) => c.name));
+    if (!cols.has('creator_token')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN creator_token TEXT');
+    }
+    if (!cols.has('unlisted')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   _prepareStatements() {
@@ -213,12 +224,12 @@ class Store {
           id, title, mode, status, result, end_reason, winner,
           fen, pgn, turn, engine_level, move_count, last_san,
           time_control_json, players_json, clocks_json, draw_offer,
-          created_at, updated_at, updated_at_ms
+          created_at, updated_at, updated_at_ms, creator_token, unlisted
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?
+          ?, ?, ?, ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -238,11 +249,20 @@ class Store {
           clocks_json = excluded.clocks_json,
           draw_offer = excluded.draw_offer,
           updated_at = excluded.updated_at,
-          updated_at_ms = excluded.updated_at_ms
+          updated_at_ms = excluded.updated_at_ms,
+          creator_token = COALESCE(excluded.creator_token, games.creator_token),
+          unlisted = excluded.unlisted
       `),
       getGame: this.db.prepare('SELECT * FROM games WHERE id = ?'),
-      listGames: this.db.prepare('SELECT * FROM games ORDER BY updated_at_ms DESC LIMIT ?'),
-      listGamesByStatus: this.db.prepare('SELECT * FROM games WHERE status = ? ORDER BY updated_at_ms DESC LIMIT ?'),
+      listGames: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'),
+      listGamesByStatus: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 AND status = ? ORDER BY updated_at_ms DESC LIMIT ?'),
+      countActiveByMode: this.db.prepare("SELECT COUNT(*) AS cnt FROM games WHERE mode = ? AND status = 'active'"),
+      pruneByAge: this.db.prepare("DELETE FROM games WHERE id != 'opera1858' AND status != 'active' AND updated_at_ms < ?"),
+      pruneByCap: this.db.prepare(`
+        DELETE FROM games
+        WHERE id != 'opera1858'
+          AND id NOT IN (SELECT id FROM games ORDER BY updated_at_ms DESC LIMIT ?)
+      `),
       deleteGame: this.db.prepare('DELETE FROM games WHERE id = ?'),
       insertMove: this.db.prepare(`
         INSERT INTO moves (game_id, ply, data_json)
@@ -377,7 +397,9 @@ class Store {
       game.drawOffer || null,
       game.createdAt,
       game.updatedAt,
-      updatedAtMs
+      updatedAtMs,
+      game.creatorToken || null,
+      game.unlisted ? 1 : 0
     );
   }
 
@@ -403,6 +425,8 @@ class Store {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       updatedAtMs: row.updated_at_ms,
+      creatorToken: row.creator_token || null,
+      unlisted: Boolean(row.unlisted),
     };
     if (moveHistory !== null) {
       game.moveHistory = moveHistory;
@@ -457,7 +481,7 @@ class Store {
       model: cfg.model || (cfg.type === 'engine' ? `Aurelia ${engineLevel}` : cfg.type === 'human' ? 'Human Player' : 'Unclaimed Agent'),
       color: cfg.color || (side === 'white' ? '#c9a45c' : '#8fa998'),
       joined: cfg.joined !== undefined ? cfg.joined : cfg.type !== 'agent',
-      token: cfg.type === 'agent' || cfg.requireToken ? makeToken() : null,
+      token: cfg.type === 'agent' || cfg.type === 'human' || cfg.requireToken ? makeToken() : null,
       openHarness: cfg.openHarness !== false,
     });
 
@@ -488,6 +512,8 @@ class Store {
       createdAt: nowIso,
       updatedAt: nowIso,
       updatedAtMs: nowMs,
+      creatorToken: makeToken(),
+      unlisted: Boolean(opts.unlisted),
     };
 
     if (mode === 'agent_vs_agent' && (!game.players.white.joined || !game.players.black.joined)) {
@@ -558,6 +584,24 @@ class Store {
     return info.changes > 0;
   }
 
+  countActiveByMode(mode) {
+    const row = this.stmts.countActiveByMode.get(mode);
+    return row ? Number(row.cnt) : 0;
+  }
+
+  pruneOldGames({ maxGames = 2000, maxAgeDays = 14 } = {}) {
+    const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
+    const aged = this.stmts.pruneByAge.run(cutoffMs).changes || 0;
+    const capped = this.stmts.pruneByCap.run(maxGames).changes || 0;
+    if (aged + capped > 0) {
+      // Drop evicted games from LRU cache
+      for (const id of Array.from(this.cache.keys())) {
+        if (!this.stmts.getGame.get(id)) this.cache.delete(id);
+      }
+    }
+    return aged + capped;
+  }
+
   ensureLeaderboardEntry(player) {
     const slug = `${player.type}-${String(player.name || 'anon').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
     const existing = this.stmts.getLeaderboardRow.get(slug);
@@ -582,6 +626,8 @@ class Store {
 
   recordResult(game) {
     if (!game || !game.result || game.mode === 'demo' || game.mode === 'showcase') return;
+    // Require at least 10 plies (5 full moves) to prevent 0-move resign Elo farming
+    if (!game.moveHistory || game.moveHistory.length < 10) return;
     const wEntry = this.ensureLeaderboardEntry(game.players.white);
     const bEntry = this.ensureLeaderboardEntry(game.players.black);
 
