@@ -137,6 +137,12 @@
           <stop offset="0%" stop-color="rgba(255,244,218,0.42)"/>
           <stop offset="100%" stop-color="rgba(255,244,218,0.06)"/>
         </linearGradient>
+      <pattern id="mini-chk" width="20" height="20" patternUnits="userSpaceOnUse">
+        <rect width="10" height="10" fill="var(--sq-light)"/>
+        <rect x="10" width="10" height="10" fill="var(--sq-dark)"/>
+        <rect y="10" width="10" height="10" fill="var(--sq-dark)"/>
+        <rect x="10" y="10" width="10" height="10" fill="var(--sq-light)"/>
+      </pattern>
       </defs>`,
     ];
 

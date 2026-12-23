@@ -10,7 +10,8 @@
     "dev": "node --watch server/index.js",
     "mcp": "node mcp-server.js",
     "cli": "node harness/play_cli.js",
-    "duel": "node harness/demo_duel.js"
+    "duel": "node harness/demo_duel.js",
+    "bench": "node scripts/benchmark.js"
   },
   "dependencies": {
     "chess.js": "^1.4.0",

@@ -883,6 +883,11 @@ function fenKey(fen) {
   return parts.slice(0, 4).join(' ');
 }
 
+function evaluateFenFast(fen) {
+  parseFenTo0x88(fen);
+  return evaluate0x88White();
+}
+
 function evaluateWhite(chess) {
   if (chess.isCheckmate()) return chess.turn() === 'w' ? -99999 : 99999;
   if (chess.isDraw() || chess.isStalemate() || chess.isThreefoldRepetition() || chess.isInsufficientMaterial()) {
@@ -1150,6 +1155,7 @@ function getCapturedPieces(chess) {
 module.exports = {
   LEVELS,
   evaluateWhite,
+  evaluateFenFast,
   chooseBestMove,
   classifyMoveQuality,
   getAsciiBoard,

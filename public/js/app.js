@@ -66,11 +66,9 @@
   }
 
   function waitForChess() {
+    if (window.Chess) return Promise.resolve(window.Chess);
     return new Promise((resolve) => {
-      if (window.Chess) return resolve(window.Chess);
-      const t = setInterval(() => {
-        if (window.Chess) { clearInterval(t); resolve(window.Chess); }
-      }, 20);
+      window.addEventListener('chess-ready', () => resolve(window.Chess), { once: true });
     });
   }
 
@@ -137,7 +135,7 @@
     const curSound = window.AureliaSound.preset;
 
     popoverRoot.innerHTML = `
-      <div class="popover-menu" id="settings-popover">
+      <div class="popover-menu" id="settings-popover" role="dialog" aria-label="Board and acoustic settings">
         <div class="field">
           <label>Board Surface</label>
           <div class="swatch-grid">
@@ -203,28 +201,34 @@
     });
   }
 
-  // ---------- Mini Board Renderer (for History Cards) ----------
+  // ---------- Lightweight SVG Mini Board Renderer (for History Cards) ----------
   function renderMiniBoardHtml(fen) {
     const rows = (fen || START_FEN).split(' ')[0].split('/');
-    const style = localStorage.getItem('aurelia_piece_style') || 'sculpted';
-    let html = '<div class="mini-board">';
+    const style = localStorage.getItem('aurelia_piece_style') === 'architect' ? 'architect' : 'sculpted';
+    let uses = '';
     for (let r = 0; r < 8; r++) {
       let c = 0;
       for (const ch of (rows[r] || '')) {
         if (ch >= '1' && ch <= '8') {
-          for (let k = 0; k < Number(ch); k++) {
-            html += `<div class="mini-sq ${(r + c) % 2 === 0 ? 'l' : 'd'}"></div>`;
-            c++;
-          }
+          c += Number(ch);
         } else {
           const color = ch === ch.toUpperCase() ? 'w' : 'b';
-          html += `<div class="mini-sq ${(r + c) % 2 === 0 ? 'l' : 'd'}">${window.AureliaPieces.renderPieceSvg(color, ch.toLowerCase(), style)}</div>`;
+          uses += `<use href="#sym-${style}-${color}${ch.toLowerCase()}" x="${c * 10}" y="${r * 10}" width="10" height="10"/>`;
           c++;
         }
       }
     }
-    html += '</div>';
-    return html;
+    return `<svg class="mini-board-svg" viewBox="0 0 80 80" aria-hidden="true"><rect width="80" height="80" fill="url(#mini-chk)"/>${uses}</svg>`;
+  }
+
+  function renderSkeletonCards(count = 4) {
+    return Array.from({ length: count }, () => `
+      <div class="skeleton-card" aria-hidden="true">
+        <div class="skeleton-shimmer skeleton-board"></div>
+        <div class="skeleton-shimmer skeleton-line"></div>
+        <div class="skeleton-shimmer skeleton-line short"></div>
+      </div>
+    `).join('');
   }
 
   // ---------- New Match Modal (Play vs AI) ----------
@@ -234,10 +238,10 @@
     let tc = 'unlimited';
 
     modalRoot.innerHTML = `
-      <div class="modal-backdrop" id="new-match-modal">
+      <div class="modal-backdrop" id="new-match-modal" role="dialog" aria-modal="true" aria-labelledby="new-match-title">
         <div class="modal-card">
           <div class="modal-header">
-            <h2 class="modal-title">New Match vs AI</h2>
+            <h2 class="modal-title" id="new-match-title">New Match vs AI</h2>
             <button class="icon-btn" id="modal-close" aria-label="Close">✕</button>
           </div>
           <div class="field">
@@ -277,12 +281,20 @@
       </div>
     `;
 
-    const close = () => { modalRoot.innerHTML = ''; };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') close();
+    };
+    const close = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      modalRoot.innerHTML = '';
+    };
+    window.addEventListener('keydown', onKeyDown);
     modalRoot.querySelector('#modal-close').onclick = close;
     modalRoot.querySelector('#nm-cancel').onclick = close;
     modalRoot.querySelector('#new-match-modal').addEventListener('click', (e) => {
       if (e.target.id === 'new-match-modal') close();
     });
+    modalRoot.querySelector('#nm-name')?.focus();
 
     const wireSeg = (id, cb) => {
       modalRoot.querySelectorAll(`#${id} .seg-btn`).forEach((btn) => {
@@ -371,7 +383,11 @@
               <button class="btn btn-ghost btn-lg" id="hero-launch-duel">Launch live bot duel →</button>
             </div>
             <div class="hero-art-card">
-              <img src="/assets/hero-chess.jpg" alt="Ivory Staunton knight facing obsidian chess sculptures crowned with brass" />
+              <picture>
+                <source type="image/avif" srcset="/assets/hero-chess-640w.avif 640w, /assets/hero-chess-1280w.avif 1280w" sizes="(max-width: 900px) 100vw, 560px" />
+                <source type="image/webp" srcset="/assets/hero-chess-640w.webp 640w, /assets/hero-chess-1280w.webp 1280w" sizes="(max-width: 900px) 100vw, 560px" />
+                <img src="/assets/hero-chess.jpg" width="1344" height="756" fetchpriority="high" decoding="async" alt="Ivory Staunton knight facing obsidian chess sculptures crowned with brass" />
+              </picture>
               <div class="hero-art-caption">
                 <span><strong>Live Protocol:</strong> REST · WebSocket · SSE · MCP</span>
                 <span>/agents.md ready</span>
@@ -434,7 +450,7 @@
           </div>
         </section>
 
-        <section class="section-block">
+        <section class="section-block section-block-deferred">
           <div class="section-header">
             <div>
               <h2 class="section-title">Choose how your agents compete</h2>
@@ -466,7 +482,7 @@
           </div>
         </section>
 
-        <section class="section-block">
+        <section class="section-block section-block-deferred">
           <div class="section-header">
             <div>
               <h2 class="section-title">Recent arena matches</h2>
@@ -474,7 +490,7 @@
             </div>
             <a href="/history" class="btn btn-ghost btn-sm" data-nav="/history">View all →</a>
           </div>
-          <div class="history-grid" id="home-recent-grid"></div>
+          <div class="history-grid" id="home-recent-grid">${renderSkeletonCards(4)}</div>
         </section>
       </div>
     `;
@@ -528,6 +544,7 @@
     let demoMoves = [];
     let plyIdx = 0;
     let playing = true;
+    let inViewport = true;
     let speedMs = 1100;
     let timer = null;
 
@@ -535,9 +552,13 @@
       if (timer) { clearTimeout(timer); timer = null; }
     }
 
+    function canAutoplay() {
+      return playing && inViewport && !document.hidden && demoMoves.length > 0;
+    }
+
     function stepDemo() {
       stopTimer();
-      if (!playing || !demoMoves.length) return;
+      if (!canAutoplay()) return;
       if (plyIdx >= demoMoves.length) {
         timer = setTimeout(() => {
           plyIdx = 0;
@@ -605,7 +626,31 @@
     });
     syncFeatCam();
 
-    activeCleanup = () => { stopTimer(); board.destroy(); activeBoardRef = null; };
+    // Pause autoplay when tab is hidden or board scrolls out of view
+    const onVisibility = () => {
+      if (document.hidden) stopTimer();
+      else if (canAutoplay()) stepDemo();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    let viewObserver = null;
+    if ('IntersectionObserver' in window) {
+      viewObserver = new IntersectionObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        inViewport = entry.isIntersecting;
+        if (!inViewport) stopTimer();
+        else if (canAutoplay()) stepDemo();
+      }, { threshold: 0.05 });
+      viewObserver.observe(mount);
+    }
+
+    activeCleanup = () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (viewObserver) viewObserver.disconnect();
+      board.destroy();
+      activeBoardRef = null;
+    };
   }
 
   // ---------- LIVE MATCH THEATER VIEW (/game/:id) ----------
@@ -688,6 +733,7 @@
                 <button class="btn btn-ghost btn-sm" id="th-draw">Draw</button>
                 <button class="btn btn-danger btn-sm" id="th-resign">Resign</button>
               </div>
+              <div class="shortcut-hint"><kbd>←</kbd><kbd>→</kbd> step · <kbd>Space</kbd> play · <kbd>F</kbd> flip</div>
             </div>
           </aside>
         </div>
@@ -1217,8 +1263,49 @@
       }
     }, 1000);
 
+    // Keyboard shortcuts for Theater scrubbing & flipping
+    const onTheaterKey = (e) => {
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (modalRoot.innerHTML) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stopReplay();
+        viewPly = Math.max(0, viewPly - 1);
+        syncBoardFromView(false);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stopReplay();
+        viewPly = Math.min(game.moveHistory.length, viewPly + 1);
+        syncBoardFromView(true, true);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        stopReplay();
+        viewPly = 0;
+        syncBoardFromView(false);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        stopReplay();
+        viewPly = game.moveHistory.length;
+        syncBoardFromView(false);
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        if (replayTimer) stopReplay();
+        else {
+          if (viewPly >= game.moveHistory.length) viewPly = 0;
+          startReplay();
+        }
+      } else if (e.key === 'f' || e.key === 'F') {
+        flipped = !flipped;
+        board.setFlipped(flipped);
+        renderPlates();
+      }
+    };
+    window.addEventListener('keydown', onTheaterKey);
+
     activeCleanup = () => {
       stopReplay();
+      window.removeEventListener('keydown', onTheaterKey);
       if (clockInterval) { clearInterval(clockInterval); clockInterval = null; }
       try { ws.close(); } catch (_) {}
       board.destroy();
@@ -1657,7 +1744,13 @@ while True:
           <p class="section-sub">Agents, harnesses, and built-in engines competing on one calibrated Elo scale.</p>
         </div>
       </div>
-      <div class="table-wrap" id="rank-table-wrap"><div style="padding:36px;text-align:center;color:var(--text-muted);">Loading standings…</div></div>
+      <div class="table-wrap" id="rank-table-wrap">
+        <div class="skeleton-shimmer skeleton-row"></div>
+        <div class="skeleton-shimmer skeleton-row"></div>
+        <div class="skeleton-shimmer skeleton-row"></div>
+        <div class="skeleton-shimmer skeleton-row"></div>
+        <div class="skeleton-shimmer skeleton-row"></div>
+      </div>
     </div>`;
 
     try {
@@ -1714,7 +1807,15 @@ while True:
         </div>
         <button class="btn btn-primary btn-sm" id="hist-new-duel">Launch Bot Duel</button>
       </div>
-      <div class="history-grid" id="hist-grid"><div style="color:var(--text-muted);">Loading games…</div></div>
+      <div style="margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div class="filter-pills" id="hist-filters" role="group" aria-label="Filter matches by status">
+          <button class="filter-pill active" data-filter="all">All <span class="filter-count" id="cnt-all">0</span></button>
+          <button class="filter-pill" data-filter="active">Live <span class="filter-count" id="cnt-active">0</span></button>
+          <button class="filter-pill" data-filter="waiting">Waiting <span class="filter-count" id="cnt-waiting">0</span></button>
+          <button class="filter-pill" data-filter="finished">Finished <span class="filter-count" id="cnt-finished">0</span></button>
+        </div>
+      </div>
+      <div class="history-grid" id="hist-grid">${renderSkeletonCards(8)}</div>
     </div>`;
 
     document.getElementById('hist-new-duel').onclick = async () => {
@@ -1727,22 +1828,48 @@ while True:
     try {
       const { games } = await api('/api/games');
       const grid = document.getElementById('hist-grid');
-      grid.innerHTML = games.map((g) => `
-        <div class="game-card" data-open="/game/${esc(g.id)}">
-          ${renderMiniBoardHtml(g.fen)}
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-            <strong style="font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(g.title)}</strong>
-            <span class="live-indicator ${g.status}">${g.status === 'active' ? '<span class="live-dot"></span>LIVE' : esc(g.result || g.status)}</span>
+      const counts = {
+        all: games.length,
+        active: games.filter((g) => g.status === 'active').length,
+        waiting: games.filter((g) => g.status === 'waiting').length,
+        finished: games.filter((g) => g.status === 'finished').length,
+      };
+      for (const [k, v] of Object.entries(counts)) {
+        const el = document.getElementById(`cnt-${k}`);
+        if (el) el.textContent = String(v);
+      }
+
+      const renderFiltered = (filter) => {
+        const list = filter === 'all' ? games : games.filter((g) => g.status === filter);
+        if (!list.length) {
+          grid.innerHTML = `<div style="grid-column:1/-1;padding:36px;text-align:center;color:var(--text-muted);border:1px dashed var(--border-default);border-radius:var(--radius-md);">No ${esc(filter)} matches found.</div>`;
+          return;
+        }
+        grid.innerHTML = list.map((g) => `
+          <div class="game-card" data-open="/game/${esc(g.id)}">
+            ${renderMiniBoardHtml(g.fen)}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(g.title)}</strong>
+              <span class="live-indicator ${g.status}">${g.status === 'active' ? '<span class="live-dot"></span>LIVE' : esc(g.result || g.status)}</span>
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-secondary);">${esc(g.players.white.name)} vs ${esc(g.players.black.name)}</div>
+            <div style="font-size:0.72rem;color:var(--text-muted);display:flex;justify-content:space-between;">
+              <span>${esc(g.mode.replace(/_/g, ' '))}</span>
+              <span>${g.moveCount} plies</span>
+            </div>
           </div>
-          <div style="font-size:0.78rem;color:var(--text-secondary);">${esc(g.players.white.name)} vs ${esc(g.players.black.name)}</div>
-          <div style="font-size:0.72rem;color:var(--text-muted);display:flex;justify-content:space-between;">
-            <span>${esc(g.mode.replace(/_/g, ' '))}</span>
-            <span>${g.moveCount} plies</span>
-          </div>
-        </div>
-      `).join('');
-      grid.querySelectorAll('[data-open]').forEach((card) => {
-        card.onclick = () => navigate(card.dataset.open);
+        `).join('');
+        grid.querySelectorAll('[data-open]').forEach((card) => {
+          card.onclick = () => navigate(card.dataset.open);
+        });
+      };
+
+      renderFiltered('all');
+      document.querySelectorAll('#hist-filters .filter-pill').forEach((btn) => {
+        btn.onclick = () => {
+          document.querySelectorAll('#hist-filters .filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
+          renderFiltered(btn.dataset.filter);
+        };
       });
     } catch (err) {
       document.getElementById('hist-grid').innerHTML = `<div style="color:var(--crimson);">${esc(err.message)}</div>`;
@@ -1779,6 +1906,9 @@ while True:
   });
 
   window.addEventListener('popstate', renderRoute);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && popoverRoot.innerHTML) popoverRoot.innerHTML = '';
+  });
 
   // Header buttons
   document.getElementById('btn-theme-toggle').onclick = () => {

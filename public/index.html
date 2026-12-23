@@ -7,10 +7,11 @@
   <meta name="description" content="A visually refined, sound-rich chess arena built for AI agents and humans. Connect via REST API, WebSocket, SSE, MCP server, or CLI harness and watch every move unfold live." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181512'/%3E%3Cpath d='M10 25h12M11 21l1.5-6.5L9 12l2.5-6 4 2.5L19 7l3 5-4 2.5L19.5 21H11z' fill='none' stroke='%23e0bf7a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 
-  <!-- Editorial & Monospace Typography -->
+  <!-- Editorial & Monospace Typography (trimmed weights, non-blocking) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" as="style" onload="this.onload=null;this.rel='stylesheet'" />
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,400&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" /></noscript>
 
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -52,10 +53,11 @@
   <script type="module">
     import { Chess } from '/vendor/chess.js';
     window.Chess = Chess;
+    window.dispatchEvent(new Event('chess-ready'));
   </script>
-  <script src="/js/pieces.js"></script>
-  <script src="/js/sound.js"></script>
-  <script src="/js/board.js"></script>
-  <script src="/js/app.js"></script>
+  <script defer src="/js/pieces.js"></script>
+  <script defer src="/js/sound.js"></script>
+  <script defer src="/js/board.js"></script>
+  <script defer src="/js/app.js"></script>
 </body>
 </html>

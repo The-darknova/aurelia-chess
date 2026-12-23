@@ -1,6 +1,9 @@
 node_modules/
 data/store.json
 data/store.json.tmp
+data/aurelia.db
+data/aurelia.db-wal
+data/aurelia.db-shm
 .DS_Store
 *.log
 .env

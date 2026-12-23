@@ -1,17 +1,21 @@
 'use strict';
 
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const zlib = require('zlib');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const { WebSocketServer } = require('ws');
 const { Chess } = require('chess.js');
 
 const { Store } = require('./store');
+const { EnginePool } = require('./engine-pool');
 const {
   LEVELS,
   evaluateWhite,
+  evaluateFenFast,
   chooseBestMove,
   classifyMoveQuality,
   getAsciiBoard,
@@ -21,13 +25,81 @@ const { buildAgentsMarkdown, buildOpenApiSpec } = require('./docs');
 
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '0.0.0.0';
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+// Pre-compress static text assets into memory once at startup (br + gzip + raw)
+const staticCache = new Map();
+function buildStaticCache(dir, prefix = '') {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const urlPath = `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      buildStaticCache(full, urlPath);
+      continue;
+    }
+    const ext = path.extname(entry.name).toLowerCase();
+    const contentType = MIME_TYPES[ext];
+    if (!contentType) continue;
+    const raw = fs.readFileSync(full);
+    const br = zlib.brotliCompressSync(raw, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 },
+    });
+    const gzip = zlib.gzipSync(raw, { level: 9 });
+    const etag = `"${crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 16)}"`;
+    const isHtml = ext === '.html';
+    staticCache.set(urlPath, {
+      raw,
+      br,
+      gzip,
+      etag,
+      contentType,
+      cacheControl: isHtml ? 'no-cache' : 'public, max-age=86400',
+    });
+  }
+}
+buildStaticCache(PUBLIC_DIR);
+
+function sendCachedStatic(req, res, asset) {
+  if (req.headers['if-none-match'] === asset.etag) {
+    res.status(304).end();
+    return;
+  }
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Content-Type', asset.contentType);
+  res.setHeader('ETag', asset.etag);
+  res.setHeader('Cache-Control', asset.cacheControl);
+  res.setHeader('Vary', 'Accept-Encoding');
+
+  let payload = asset.raw;
+  if (acceptEnc.includes('br') && asset.br.length < asset.raw.length) {
+    res.setHeader('Content-Encoding', 'br');
+    payload = asset.br;
+  } else if (acceptEnc.includes('gzip') && asset.gzip.length < asset.raw.length) {
+    res.setHeader('Content-Encoding', 'gzip');
+    payload = asset.gzip;
+  }
+  res.setHeader('Content-Length', payload.length);
+  res.end(payload);
+}
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
-// Lightweight response-time header + gzip compression (skips SSE & small payloads)
+// Lightweight response-time header + fast Brotli/Gzip API compression
 const COMPRESSIBLE_RE = /^(application\/(json|javascript)|text\/(html|css|plain|markdown|javascript))/i;
+const BR_FAST_OPTS = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
 app.use((req, res, next) => {
   const start = performance.now();
   const origWriteHead = res.writeHead;
@@ -43,7 +115,9 @@ app.use((req, res, next) => {
     return next();
   }
   const acceptEnc = String(req.headers['accept-encoding'] || '');
-  if (!acceptEnc.includes('gzip')) return next();
+  const useBr = acceptEnc.includes('br');
+  const useGzip = acceptEnc.includes('gzip');
+  if (!useBr && !useGzip) return next();
 
   const origSend = res.send.bind(res);
   res.send = (body) => {
@@ -58,13 +132,23 @@ app.use((req, res, next) => {
     }
     const ct = String(res.getHeader('Content-Type') || '');
     if (buf && buf.length >= 1024 && COMPRESSIBLE_RE.test(ct)) {
-      zlib.gzip(buf, { level: 6 }, (err, zipped) => {
-        if (err || res.headersSent) return origSend(body);
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Length', zipped.length);
-        res.end(zipped);
-      });
+      if (useBr) {
+        zlib.brotliCompress(buf, BR_FAST_OPTS, (err, zipped) => {
+          if (err || res.headersSent) return origSend(body);
+          res.setHeader('Content-Encoding', 'br');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', zipped.length);
+          res.end(zipped);
+        });
+      } else {
+        zlib.gzip(buf, { level: 4 }, (err, zipped) => {
+          if (err || res.headersSent) return origSend(body);
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', zipped.length);
+          res.end(zipped);
+        });
+      }
       return res;
     }
     return origSend(body);
@@ -75,6 +159,100 @@ app.use((req, res, next) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 const store = new Store();
+const enginePool = new EnginePool();
+enginePool.warmup(2); // Keep 2 lightweight workers warm for zero cold-start latency
+
+// Bounded response cache for hot read endpoints (invalidated when game.updatedAtMs / moveCount changes)
+const RESP_CACHE_MAX = 128;
+const responseCache = new Map();
+function sendCachedJsonResponse(req, res, cacheKey, versionKey, buildFn) {
+  let entry = responseCache.get(cacheKey);
+  if (!entry || entry.version !== versionKey) {
+    const raw = Buffer.from(JSON.stringify(buildFn()));
+    const br = raw.length >= 1024 ? zlib.brotliCompressSync(raw, BR_FAST_OPTS) : null;
+    const gzip = raw.length >= 1024 ? zlib.gzipSync(raw, { level: 4 }) : null;
+    entry = { version: versionKey, raw, br, gzip };
+    if (responseCache.size >= RESP_CACHE_MAX) {
+      responseCache.delete(responseCache.keys().next().value);
+    }
+    responseCache.set(cacheKey, entry);
+  } else {
+    responseCache.delete(cacheKey);
+    responseCache.set(cacheKey, entry);
+  }
+
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  let payload = entry.raw;
+  if (entry.br && acceptEnc.includes('br')) {
+    res.setHeader('Content-Encoding', 'br');
+    res.setHeader('Vary', 'Accept-Encoding');
+    payload = entry.br;
+  } else if (entry.gzip && acceptEnc.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    payload = entry.gzip;
+  }
+  res.setHeader('Content-Length', payload.length);
+  res.end(payload);
+}
+
+// Bounded FEN position cache avoids repeated new Chess() + move generation on hot reads
+const FEN_CACHE_MAX = 2048;
+const fenCache = new Map();
+function computeFenMeta(fen, chess, evalOverride, needAscii = false) {
+  const legalVerbose = chess.moves({ verbose: true });
+  const inCheck = chess.isCheck();
+  const isCheckmate = legalVerbose.length === 0 && inCheck;
+  const isStalemate = legalVerbose.length === 0 && !inCheck;
+  const isInsufficient = !isCheckmate && !isStalemate && chess.isInsufficientMaterial();
+  const isDraw = isStalemate || isInsufficient || chess.isDrawByFiftyMoves();
+  const evalCpWhite = isCheckmate
+    ? (chess.turn() === 'w' ? -99999 : 99999)
+    : isDraw
+      ? 0
+      : (evalOverride !== undefined ? evalOverride : evaluateFenFast(fen));
+  return {
+    legalMoves: legalVerbose.map((m) => m.san),
+    legalUci: legalVerbose.map((m) => m.from + m.to + (m.promotion || '')),
+    inCheck,
+    isCheckmate,
+    isStalemate,
+    isInsufficient,
+    isDraw,
+    captured: getCapturedPieces(chess),
+    evalCpWhite,
+    ascii: needAscii ? getAsciiBoard(chess) : null,
+  };
+}
+
+function getFenMeta(fen, needAscii = false) {
+  let meta = fenCache.get(fen);
+  if (!meta) {
+    const chess = new Chess(fen);
+    meta = computeFenMeta(fen, chess, undefined, needAscii);
+    if (fenCache.size >= FEN_CACHE_MAX) {
+      fenCache.delete(fenCache.keys().next().value);
+    }
+    fenCache.set(fen, meta);
+  } else {
+    fenCache.delete(fen);
+    fenCache.set(fen, meta);
+    if (needAscii && meta.ascii === null) {
+      meta.ascii = getAsciiBoard(new Chess(fen));
+    }
+  }
+  return meta;
+}
+
+function seedFenMeta(fen, chess, evalOverride) {
+  const meta = computeFenMeta(fen, chess, evalOverride, false);
+  if (fenCache.size >= FEN_CACHE_MAX) {
+    fenCache.delete(fenCache.keys().next().value);
+  }
+  fenCache.set(fen, meta);
+  return meta;
+}
 
 // Track active engine timers & SSE/WS subscribers & long-poll waiters
 const engineTimers = new Map();
@@ -119,11 +297,10 @@ function sanitizePlayer(p, includeToken = false) {
 }
 
 function buildPublicGame(game, includeTokens = false) {
-  const chess = new Chess(game.fen);
-  const legalVerbose = chess.moves({ verbose: true });
+  const meta = getFenMeta(game.fen, false);
   const evalCpWhite = game.moveHistory.length
     ? game.moveHistory[game.moveHistory.length - 1].evalCpWhite
-    : evaluateWhite(chess);
+    : meta.evalCpWhite;
   return {
     id: game.id,
     title: game.title,
@@ -135,10 +312,10 @@ function buildPublicGame(game, includeTokens = false) {
     fen: game.fen,
     pgn: game.pgn,
     turn: game.turn,
-    inCheck: chess.isCheck(),
-    isCheckmate: chess.isCheckmate(),
-    isStalemate: chess.isStalemate(),
-    isDraw: chess.isDraw(),
+    inCheck: meta.inCheck,
+    isCheckmate: meta.isCheckmate,
+    isStalemate: meta.isStalemate,
+    isDraw: meta.isDraw,
     timeControl: game.timeControl,
     clocks: getEffectiveClocks(game),
     players: {
@@ -149,19 +326,18 @@ function buildPublicGame(game, includeTokens = false) {
     moveCount: game.moveHistory.length,
     lastMove: game.moveHistory.length ? game.moveHistory[game.moveHistory.length - 1] : null,
     evalCpWhite,
-    captured: getCapturedPieces(chess),
+    captured: meta.captured,
     drawOffer: game.drawOffer,
     moveHistory: game.moveHistory,
-    legalMoves: legalVerbose.map((m) => m.san),
-    legalUci: legalVerbose.map((m) => m.from + m.to + (m.promotion || '')),
+    legalMoves: meta.legalMoves,
+    legalUci: meta.legalUci,
     createdAt: game.createdAt,
     updatedAt: game.updatedAt,
   };
 }
 
 function buildCompactState(game) {
-  const chess = new Chess(game.fen);
-  const legalVerbose = chess.moves({ verbose: true });
+  const meta = getFenMeta(game.fen, true);
   const lastMove = game.moveHistory.length ? game.moveHistory[game.moveHistory.length - 1] : null;
   return {
     id: game.id,
@@ -172,13 +348,13 @@ function buildCompactState(game) {
     moveNumber: Math.floor(game.moveHistory.length / 2) + 1,
     ply: game.moveHistory.length,
     fen: game.fen,
-    ascii: getAsciiBoard(chess),
-    inCheck: chess.isCheck(),
+    ascii: meta.ascii,
+    inCheck: meta.inCheck,
     result: game.result,
     endReason: game.endReason,
     winner: game.winner,
     drawOffer: game.drawOffer,
-    evalCpWhite: lastMove ? lastMove.evalCpWhite : evaluateWhite(chess),
+    evalCpWhite: lastMove ? lastMove.evalCpWhite : meta.evalCpWhite,
     lastMove: lastMove
       ? {
           san: lastMove.san,
@@ -194,12 +370,25 @@ function buildCompactState(game) {
       black: { name: game.players.black.name, type: game.players.black.type, joined: game.players.black.joined },
     },
     clocks: getEffectiveClocks(game),
-    legalMoves: legalVerbose.map((m) => m.san),
-    legalUci: legalVerbose.map((m) => m.from + m.to + (m.promotion || '')),
+    legalMoves: meta.legalMoves,
+    legalUci: meta.legalUci,
   };
 }
 
+function hasSubscribers(gameId, event) {
+  const sseSet = sseClients.get(gameId);
+  if (sseSet && sseSet.size > 0) return true;
+  if (wss.clients.size > 0) {
+    if (event === 'lobby:update') return true;
+    for (const client of wss.clients) {
+      if (client.readyState === 1 && (!client._gameId || client._gameId === gameId)) return true;
+    }
+  }
+  return false;
+}
+
 function broadcast(gameId, event, payload) {
+  if (!hasSubscribers(gameId, event)) return;
   const msg = JSON.stringify({ event, gameId, payload, ts: Date.now() });
 
   // WebSocket clients
@@ -245,8 +434,10 @@ function clearEngineTimer(gameId) {
 }
 
 function applyGameMove(game, moveInput, meta = {}) {
+  const prevEval = game.moveHistory.length
+    ? game.moveHistory[game.moveHistory.length - 1].evalCpWhite
+    : (fenCache.get(game.fen)?.evalCpWhite ?? evaluateFenFast(game.fen));
   const chess = new Chess(game.fen);
-  const prevEval = evaluateWhite(chess);
   let moveObj = null;
 
   try {
@@ -297,8 +488,10 @@ function applyGameMove(game, moveInput, meta = {}) {
   }
   game.clocks.lastTickAt = now;
 
-  // Eval & quality
-  const evalCpWhite = meta.evalCpWhite !== undefined ? meta.evalCpWhite : evaluateWhite(chess);
+  // Eval & quality (single-pass legal move generation via seedFenMeta)
+  const afterFen = chess.fen();
+  const postMeta = seedFenMeta(afterFen, chess, meta.evalCpWhite);
+  const evalCpWhite = postMeta.evalCpWhite;
   const quality = meta.quality || classifyMoveQuality(prevEval, evalCpWhite, moveObj.color);
 
   const entry = {
@@ -312,22 +505,23 @@ function applyGameMove(game, moveInput, meta = {}) {
     captured: moveObj.captured || null,
     promotion: moveObj.promotion || null,
     flags: moveObj.flags,
-    fen: chess.fen(),
+    fen: afterFen,
     thought: meta.thought ? String(meta.thought).slice(0, 420) : '',
     confidence: typeof meta.confidence === 'number' ? Math.max(0, Math.min(100, Math.round(meta.confidence))) : null,
     thinkTimeMs: typeof meta.thinkTimeMs === 'number' ? Math.round(meta.thinkTimeMs * 10) / 10 : 0,
     evalCpWhite,
     quality,
-    inCheck: chess.isCheck(),
+    inCheck: postMeta.inCheck,
     timestamp: new Date(now).toISOString(),
   };
 
-  game.fen = chess.fen();
+  game.fen = afterFen;
   game.turn = chess.turn();
   game.moveHistory.push(entry);
   game.pgn = chess.pgn();
   game.drawOffer = null;
-  game.updatedAt = new Date(now).toISOString();
+  game.updatedAt = entry.timestamp;
+  game.updatedAtMs = now;
 
   // Check game termination
   if (flagged) {
@@ -336,13 +530,13 @@ function applyGameMove(game, moveInput, meta = {}) {
     game.result = oppSide === 'white' ? '1-0' : '0-1';
     game.endReason = 'timeout';
     store.recordResult(game);
-  } else if (chess.isCheckmate()) {
+  } else if (postMeta.isCheckmate) {
     game.status = 'finished';
     game.winner = moverSide;
     game.result = moverSide === 'white' ? '1-0' : '0-1';
     game.endReason = 'checkmate';
     store.recordResult(game);
-  } else if (chess.isStalemate()) {
+  } else if (postMeta.isStalemate) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
@@ -354,13 +548,13 @@ function applyGameMove(game, moveInput, meta = {}) {
     game.result = '1/2-1/2';
     game.endReason = 'repetition';
     store.recordResult(game);
-  } else if (chess.isInsufficientMaterial()) {
+  } else if (postMeta.isInsufficient) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
     game.endReason = 'insufficient_material';
     store.recordResult(game);
-  } else if (chess.isDraw()) {
+  } else if (postMeta.isDraw) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
@@ -370,33 +564,37 @@ function applyGameMove(game, moveInput, meta = {}) {
     game.status = 'active';
   }
 
-  store.save();
+  store.appendMove(game, entry);
 
   const pub = buildPublicGame(game, false);
-  const patch = {
-    id: pub.id,
-    title: pub.title,
-    status: pub.status,
-    result: pub.result,
-    endReason: pub.endReason,
-    winner: pub.winner,
-    fen: pub.fen,
-    pgn: pub.pgn,
-    turn: pub.turn,
-    inCheck: pub.inCheck,
-    isCheckmate: pub.isCheckmate,
-    isStalemate: pub.isStalemate,
-    isDraw: pub.isDraw,
-    clocks: pub.clocks,
-    evalCpWhite: pub.evalCpWhite,
-    captured: pub.captured,
-    drawOffer: pub.drawOffer,
-    moveCount: pub.moveCount,
-    lastMove: pub.lastMove,
-    updatedAt: pub.updatedAt,
-  };
-  broadcast(game.id, 'game:move', { move: entry, patch });
-  broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  if (hasSubscribers(game.id, 'game:move')) {
+    const patch = {
+      id: pub.id,
+      title: pub.title,
+      status: pub.status,
+      result: pub.result,
+      endReason: pub.endReason,
+      winner: pub.winner,
+      fen: pub.fen,
+      pgn: pub.pgn,
+      turn: pub.turn,
+      inCheck: pub.inCheck,
+      isCheckmate: pub.isCheckmate,
+      isStalemate: pub.isStalemate,
+      isDraw: pub.isDraw,
+      clocks: pub.clocks,
+      evalCpWhite: pub.evalCpWhite,
+      captured: pub.captured,
+      drawOffer: pub.drawOffer,
+      moveCount: pub.moveCount,
+      lastMove: pub.lastMove,
+      updatedAt: pub.updatedAt,
+    };
+    broadcast(game.id, 'game:move', { move: entry, patch });
+  }
+  if (hasSubscribers(game.id, 'lobby:update')) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
   notifyWaiters(game);
 
   if (game.status === 'active') {
@@ -418,16 +616,26 @@ function maybeScheduleEngineMove(game) {
   const delay = game.mode === 'demo' ? 450 : 110;
   broadcast(game.id, 'game:thinking', { side: activeSide, name: player.name });
 
-  const timer = setTimeout(() => {
+  const timer = setTimeout(async () => {
     engineTimers.delete(game.id);
     const live = store.getGame(game.id);
     if (!live || live.status !== 'active') return;
     const turnSide = live.turn === 'w' ? 'white' : 'black';
     if (live.players[turnSide].type !== 'engine') return;
 
-    const best = chooseBestMove(live.fen, live.players[turnSide].level || live.engineLevel || 'club');
+    const fenSnap = live.fen;
+    const level = live.players[turnSide].level || live.engineLevel || 'club';
+    let best = null;
+    try {
+      best = await enginePool.chooseBestMoveAsync(fenSnap, level);
+    } catch (_) {
+      best = chooseBestMove(fenSnap, level);
+    }
     if (!best) return;
-    applyGameMove(live, best.san, {
+    // Re-check live state after async worker search
+    const current = store.getGame(game.id);
+    if (!current || current.status !== 'active' || current.fen !== fenSnap) return;
+    applyGameMove(current, best.san, {
       thought: best.thought,
       confidence: best.confidence,
       thinkTimeMs: best.thinkTimeMs,
@@ -440,7 +648,9 @@ function maybeScheduleEngineMove(game) {
 }
 
 function summarizeGame(game) {
-  const lastMove = game.moveHistory.length ? game.moveHistory[game.moveHistory.length - 1] : null;
+  const history = game.moveHistory;
+  const moveCount = game.moveCount !== undefined && !history ? game.moveCount : (history ? history.length : 0);
+  const lastSan = history && history.length ? history[history.length - 1].san : (game.lastSan || null);
   return {
     id: game.id,
     title: game.title,
@@ -451,14 +661,14 @@ function summarizeGame(game) {
     winner: game.winner,
     fen: game.fen,
     turn: game.turn,
-    moveCount: game.moveHistory.length,
+    moveCount,
     engineLevel: game.engineLevel,
     timeControl: game.timeControl,
     players: {
       white: { name: game.players.white.name, type: game.players.white.type, model: game.players.white.model, color: game.players.white.color },
       black: { name: game.players.black.name, type: game.players.black.type, model: game.players.black.model, color: game.players.black.color },
     },
-    lastSan: lastMove ? lastMove.san : null,
+    lastSan,
     createdAt: game.createdAt,
     updatedAt: game.updatedAt,
   };
@@ -483,11 +693,8 @@ app.get('/api/openapi.json', (req, res) => {
 
 // ---------- Game CRUD ----------
 app.get('/api/games', (req, res) => {
-  const statusFilter = req.query.status;
-  let games = store.listGames(60);
-  if (statusFilter) {
-    games = games.filter((g) => g.status === statusFilter);
-  }
+  const statusFilter = req.query.status || null;
+  const games = store.listGames(60, statusFilter);
   res.json({ games: games.map(summarizeGame) });
 });
 
@@ -558,7 +765,7 @@ app.post('/api/games', (req, res) => {
   // Keep engine level metadata per side if set
   if (seatCfg.white.level) game.players.white.level = seatCfg.white.level;
   if (seatCfg.black.level) game.players.black.level = seatCfg.black.level;
-  store.save();
+  store.save(game);
 
   const baseUrl = getBaseUrl(req);
   const watchUrl = `${baseUrl}/game/${game.id}`;
@@ -586,17 +793,25 @@ app.post('/api/games', (req, res) => {
 app.get('/api/games/:id', (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
-  res.json(buildPublicGame(game, false));
+  const hasLiveClock = game.status === 'active' && game.timeControl.initialMs > 0;
+  if (hasLiveClock) return res.json(buildPublicGame(game, false));
+  const ver = `${game.updatedAtMs || game.updatedAt}:${game.moveHistory.length}:${game.status}`;
+  sendCachedJsonResponse(req, res, `pub:${game.id}`, ver, () => buildPublicGame(game, false));
 });
 
 app.get('/api/games/:id/state', (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
-  res.json(buildCompactState(game));
+  const hasLiveClock = game.status === 'active' && game.timeControl.initialMs > 0;
+  if (hasLiveClock) return res.json(buildCompactState(game));
+  const ver = `${game.updatedAtMs || game.updatedAt}:${game.moveHistory.length}:${game.status}`;
+  sendCachedJsonResponse(req, res, `state:${game.id}`, ver, () => buildCompactState(game));
 });
 
 app.delete('/api/games/:id', (req, res) => {
   clearEngineTimer(req.params.id);
+  responseCache.delete(`pub:${req.params.id}`);
+  responseCache.delete(`state:${req.params.id}`);
   const ok = store.deleteGame(req.params.id);
   if (!ok) return res.status(404).json({ error: 'Game not found' });
   res.json({ deleted: true });
@@ -629,7 +844,8 @@ app.post('/api/games/:id/join', (req, res) => {
     game.status = 'active';
   }
   game.updatedAt = new Date().toISOString();
-  store.save();
+  game.updatedAtMs = Date.now();
+  store.save(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -740,8 +956,9 @@ app.post('/api/games/:id/resign', (req, res) => {
   game.result = winner === 'white' ? '1-0' : '0-1';
   game.endReason = 'resignation';
   game.updatedAt = new Date().toISOString();
+  game.updatedAtMs = Date.now();
   store.recordResult(game);
-  store.save();
+  store.save(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -790,7 +1007,8 @@ app.post('/api/games/:id/draw', (req, res) => {
   }
 
   game.updatedAt = new Date().toISOString();
-  store.save();
+  game.updatedAtMs = Date.now();
+  store.save(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -798,11 +1016,15 @@ app.post('/api/games/:id/draw', (req, res) => {
   res.json({ game: pub });
 });
 
-app.post('/api/games/:id/hint', (req, res) => {
+app.post('/api/games/:id/hint', async (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
-  const best = chooseBestMove(game.fen, 'strong');
-  res.json({ hint: best });
+  try {
+    const best = await enginePool.chooseBestMoveAsync(game.fen, 'strong');
+    res.json({ hint: best });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Engine hint failed' });
+  }
 });
 
 app.post('/api/games/:id/takeback', (req, res) => {
@@ -829,7 +1051,8 @@ app.post('/api/games/:id/takeback', (req, res) => {
   game.winner = null;
   game.endReason = null;
   game.updatedAt = new Date().toISOString();
-  store.save();
+  game.updatedAtMs = Date.now();
+  store.syncTakeback(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -861,7 +1084,7 @@ app.post('/api/demo/duel', (req, res) => {
   });
   game.players.white.level = wLevel;
   game.players.black.level = bLevel;
-  store.save();
+  store.save(game);
 
   maybeScheduleEngineMove(game);
   res.status(201).json({
@@ -936,9 +1159,20 @@ wss.on('connection', (ws, req) => {
   });
 });
 
-// ---------- Static Frontend & SPA Routing ----------
-app.use(express.static(path.join(__dirname, '..', 'public'), {
-  maxAge: '1d',
+// ---------- Static Frontend & SPA Routing (Pre-compressed in-memory cache) ----------
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const reqPath = req.path === '/' ? '/index.html' : req.path;
+  const cached = staticCache.get(reqPath);
+  if (cached) {
+    sendCachedStatic(req, res, cached);
+    return;
+  }
+  next();
+});
+
+app.use(express.static(PUBLIC_DIR, {
+  maxAge: '7d',
   etag: true,
   setHeaders: (res, filePath) => {
     if (filePath.endsWith('index.html')) {
@@ -949,14 +1183,20 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
 
 app.use((req, res, next) => {
   if (req.path.startsWith('/api/') || req.path.startsWith('/ws')) return next();
+  const indexAsset = staticCache.get('/index.html');
+  if (indexAsset) {
+    sendCachedStatic(req, res, indexAsset);
+    return;
+  }
   res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+  res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
 });
 
 function gracefulShutdown(sig) {
   console.log(`\n  ✦  Received ${sig}, flushing store…`);
-  store.flushSync();
+  store.close();
   for (const id of engineTimers.keys()) clearEngineTimer(id);
+  enginePool.shutdown().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
 }
