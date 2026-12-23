@@ -2,6 +2,13 @@ node_modules
 .git
 .gitignore
 data
+scripts
+harness
+mcp-server.js
+Dockerfile
+docker-compose.yml
 *.log
 *.md
+*.db
+*.db-*
 .env
