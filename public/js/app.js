@@ -15,6 +15,55 @@
   let activeCleanup = null;
   let clockInterval = null;
   let activeBoardRef = null;
+  let closeSettingsPopoverFn = null;
+  let closeNewMatchModalFn = null;
+
+  // Shared focus-trap helper for accessible modals and popovers.
+  function trapFocus(container, onClose, returnFocusEl = null) {
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+    const getFocusable = () => Array.from(container.querySelectorAll(selector)).filter((el) => {
+      if (el.disabled || el.getAttribute('aria-hidden') === 'true') return false;
+      return el.getClientRects().length > 0;
+    });
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof onClose === 'function') onClose();
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const focusable = getFocusable();
+      if (!focusable.length) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !container.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !container.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    const initial = container.querySelector('[data-autofocus]') || getFocusable()[0];
+    if (initial && typeof initial.focus === 'function') initial.focus();
+    let released = false;
+    return (restoreFocus = true) => {
+      if (released) return;
+      released = true;
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (restoreFocus && returnFocusEl && returnFocusEl.isConnected && typeof returnFocusEl.focus === 'function') {
+        returnFocusEl.focus();
+      }
+    };
+  }
 
   // ---------- Utility Helpers ----------
   function esc(str) {
@@ -181,7 +230,11 @@
   }
 
   function openSettingsPopover() {
-    if (popoverRoot.innerHTML) { popoverRoot.innerHTML = ''; return; }
+    if (closeSettingsPopoverFn) {
+      closeSettingsPopoverFn(true);
+      return;
+    }
+    const triggerEl = document.getElementById('btn-settings');
     const curBoard = localStorage.getItem('aurelia_board_theme') || 'walnut';
     const curPiece = localStorage.getItem('aurelia_piece_style') || 'sculpted';
     const curSound = window.AureliaSound.preset;
@@ -265,6 +318,17 @@
       activeBoardRef?.setPremovesEnabled(enabled);
       activeBoardRef?.onPremoveToggle?.(enabled);
     });
+
+    const popoverEl = popoverRoot.querySelector('#settings-popover');
+    let releaseFocus = null;
+    const close = (restoreFocus = true) => {
+      if (closeSettingsPopoverFn !== close) return;
+      closeSettingsPopoverFn = null;
+      popoverRoot.innerHTML = '';
+      if (releaseFocus) releaseFocus(restoreFocus);
+    };
+    closeSettingsPopoverFn = close;
+    releaseFocus = trapFocus(popoverEl, () => close(true), triggerEl);
   }
 
   // ---------- Lightweight SVG Mini Board Renderer (for History Cards) ----------
@@ -298,7 +362,13 @@
   }
 
   // ---------- New Match Modal (Play vs AI) ----------
-  function openNewMatchModal() {
+  function openNewMatchModal(openerEl = null) {
+    if (closeSettingsPopoverFn) closeSettingsPopoverFn(false);
+    if (closeNewMatchModalFn) closeNewMatchModalFn(false);
+    const triggerEl = openerEl instanceof HTMLElement
+      ? openerEl
+      : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
     let side = 'white';
     let level = 'club';
     let tc = 'unlimited';
@@ -312,7 +382,7 @@
           </div>
           <div class="field">
             <label>Your Name</label>
-            <input type="text" id="nm-name" value="Guest Player" maxlength="32" />
+            <input type="text" id="nm-name" value="Guest Player" maxlength="32" data-autofocus />
           </div>
           <div class="field">
             <label>Play As</label>
@@ -359,20 +429,21 @@
       </div>
     `;
 
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') close();
-    };
-    const close = () => {
-      window.removeEventListener('keydown', onKeyDown);
+    const modalEl = modalRoot.querySelector('#new-match-modal');
+    let releaseFocus = null;
+    const close = (restoreFocus = true) => {
+      if (closeNewMatchModalFn !== close) return;
+      closeNewMatchModalFn = null;
       modalRoot.innerHTML = '';
+      if (releaseFocus) releaseFocus(restoreFocus);
     };
-    window.addEventListener('keydown', onKeyDown);
-    modalRoot.querySelector('#modal-close').onclick = close;
-    modalRoot.querySelector('#nm-cancel').onclick = close;
-    modalRoot.querySelector('#new-match-modal').addEventListener('click', (e) => {
-      if (e.target.id === 'new-match-modal') close();
+    closeNewMatchModalFn = close;
+    releaseFocus = trapFocus(modalEl, () => close(true), triggerEl);
+    modalRoot.querySelector('#modal-close').onclick = () => close(true);
+    modalRoot.querySelector('#nm-cancel').onclick = () => close(true);
+    modalEl.addEventListener('click', (e) => {
+      if (e.target.id === 'new-match-modal') close(true);
     });
-    modalRoot.querySelector('#nm-name')?.focus();
 
     const wireSeg = (id, cb) => {
       modalRoot.querySelectorAll(`#${id} .seg-btn`).forEach((btn) => {
@@ -472,7 +543,7 @@
           body: JSON.stringify(payload),
         });
         saveGameTokens(res);
-        close();
+        close(false);
         navigate(`/game/${res.id}`);
       } catch (err) {
         toast(err.message);
@@ -918,7 +989,15 @@
       onMove: async (mv) => {
         if (viewPly !== game.moveHistory.length) return;
         try {
-          const seatToken = pickSeatToken(game, getHumanSeatSide(game));
+          let seatToken;
+          if (overrideMode && hasControlToken()) {
+            const tokens = getGameTokens(game.id);
+            const activeSide = game.turn === 'w' ? 'white' : 'black';
+            // Prefer the active seat token; fall back to creator token for engine/non-human turns
+            seatToken = tokens?.[activeSide] || tokens?.creator || pickSeatToken(game, null);
+          } else {
+            seatToken = pickSeatToken(game, getHumanSeatSide(game));
+          }
           const res = await api(`/api/games/${encodeURIComponent(game.id)}/move`, {
             method: 'POST',
             headers: seatToken ? { 'x-seat-token': seatToken } : {},
@@ -929,6 +1008,13 @@
         } catch (err) {
           toast(err.message);
           syncBoardFromView(false);
+        }
+      },
+      onPremoveChange: (pm, reason) => {
+        if (pm) {
+          announceText(`Premove queued: ${pm.from} to ${pm.to}${pm.promotion ? ', promote to Queen' : ''}.`);
+        } else if (reason === 'cancelled') {
+          announceText('Premove cancelled.');
         }
       },
       onAnnotate: (list) => {
@@ -1404,7 +1490,7 @@
       const turnSide = game.turn === 'w' ? 'white' : 'black';
       if (!humanSide || humanSide !== turnSide) return;
 
-      board.clearPremove();
+      board.clearPremove('execute');
       if (!premovesEnabled()) return;
 
       let legal = null;
@@ -1416,7 +1502,10 @@
       } catch (_) {
         legal = null;
       }
-      if (!legal) return;
+      if (!legal) {
+        announceText('Premove cancelled: illegal move.');
+        return;
+      }
 
       submittingPremove = true;
       try {
@@ -1470,30 +1559,22 @@
       const prevLen = game.moveHistory.length;
       const prevTurn = game.turn;
       const prevStatus = game.status;
+      const prevDrawOffer = game.drawOffer || null;
       game = updated;
       thinkingSide = null;
+      const nextDrawOffer = game.drawOffer || null;
 
       if (game.status === 'finished') {
         resetResignConfirm();
         clearReconnectTimer();
-        board.clearPremove();
+        board.clearPremove('system');
       } else if (game.moveHistory.length < prevLen) {
-        board.clearPremove();
+        board.clearPremove('system');
       }
 
       if (wasAtEnd && game.moveHistory.length >= prevLen) {
         viewPly = game.moveHistory.length;
         syncBoardFromView(true, sound && Boolean(moveEntry));
-        if (moveEntry) {
-          announceMove(moveEntry);
-        } else if (prevStatus !== 'finished' && game.status === 'finished') {
-          if (game.winner) {
-            const wName = game.winner === 'white' ? 'White' : 'Black';
-            announceText(`Game over. ${wName} wins by ${(game.endReason || 'finish').replace(/_/g, ' ')}.`);
-          } else {
-            announceText(`Game over. Draw by ${(game.endReason || 'agreement').replace(/_/g, ' ')}.`);
-          }
-        }
       } else if (wasAtEnd && game.moveHistory.length < prevLen) {
         viewPly = game.moveHistory.length;
         syncBoardFromView(true, false);
@@ -1502,6 +1583,29 @@
         renderPlates();
         renderDrawOfferBanner();
         renderStatusBadge();
+      }
+
+      if (moveEntry && wasAtEnd) {
+        announceMove(moveEntry);
+      } else if (prevStatus !== 'finished' && game.status === 'finished') {
+        if (game.winner) {
+          const wName = game.winner === 'white' ? 'White' : 'Black';
+          announceText(`Game over. ${wName} wins by ${(game.endReason || 'finish').replace(/_/g, ' ')}.`);
+        } else {
+          const reason = game.endReason === 'draw_agreement' ? 'agreement' : (game.endReason || 'agreement').replace(/_/g, ' ');
+          announceText(`Game over. Draw by ${reason}.`);
+        }
+      } else if (game.moveHistory.length < prevLen) {
+        const undone = prevLen - game.moveHistory.length;
+        const nextSide = game.turn === 'w' ? 'White' : 'Black';
+        announceText(undone === 1 ? `Takeback: last move undone. ${nextSide} to move.` : `Takeback: ${undone} moves undone. ${nextSide} to move.`);
+      } else if (nextDrawOffer && nextDrawOffer !== prevDrawOffer && game.status === 'active') {
+        const offererName = game.players[nextDrawOffer]?.name || (nextDrawOffer === 'white' ? 'White' : 'Black');
+        announceText(`${offererName} offered a draw.`);
+      } else if (prevDrawOffer && !nextDrawOffer && game.status === 'active' && !moveEntry) {
+        const declinerSide = prevDrawOffer === 'white' ? 'black' : 'white';
+        const declinerName = game.players[declinerSide]?.name || (declinerSide === 'white' ? 'White' : 'Black');
+        announceText(`${declinerName} declined the draw offer.`);
       }
 
       if (
@@ -1590,14 +1694,12 @@
     takebackBtn.onclick = async () => {
       try {
         const tok = pickSeatToken(game, getHumanSeatSide(game));
-        board.clearPremove();
+        board.clearPremove('system');
         const res = await api(`/api/games/${encodeURIComponent(game.id)}/takeback`, {
           method: 'POST',
           headers: tok ? { 'x-seat-token': tok } : {},
         });
-        game = res.game;
-        viewPly = game.moveHistory.length;
-        syncBoardFromView(false);
+        handleIncomingGame(res.game, null, false);
         toast('Took back last move');
       } catch (err) { toast(err.message); }
     };
@@ -1784,7 +1886,7 @@
       if (e.key === 'Escape') {
         if (board.premove) {
           e.preventDefault();
-          board.clearPremove();
+          board.clearPremove('cancelled');
         }
         if (resignArmed) {
           e.preventDefault();
@@ -2440,7 +2542,9 @@ while True:
   // ---------- Router ----------
   function renderRoute() {
     if (activeCleanup) { activeCleanup(); activeCleanup = null; }
-    popoverRoot.innerHTML = '';
+    if (closeSettingsPopoverFn) closeSettingsPopoverFn(false);
+    else popoverRoot.innerHTML = '';
+    if (closeNewMatchModalFn) closeNewMatchModalFn(false);
     const pathname = window.location.pathname;
     updateNavActive(pathname);
     window.scrollTo({ top: 0 });
@@ -2462,15 +2566,12 @@ while True:
       navigate(navEl.getAttribute('data-nav'));
       return;
     }
-    if (popoverRoot.innerHTML && !e.target.closest('#settings-popover') && !e.target.closest('#btn-settings')) {
-      popoverRoot.innerHTML = '';
+    if (closeSettingsPopoverFn && !e.target.closest('#settings-popover') && !e.target.closest('#btn-settings')) {
+      closeSettingsPopoverFn(false);
     }
   });
 
   window.addEventListener('popstate', renderRoute);
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && popoverRoot.innerHTML) popoverRoot.innerHTML = '';
-  });
 
   // Header buttons
   document.getElementById('btn-theme-toggle').onclick = () => {

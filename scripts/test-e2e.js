@@ -1245,6 +1245,57 @@ async function runTests() {
       assert.ok(accepted.data.game.pgn.includes('[Result "1/2-1/2"]'), 'Accepted draw PGN must include 1/2-1/2 result');
     });
 
+    // 19. Override token authorization (#22) and dialog focus-trap / aria-live contracts (#28)
+    await step('Override seat token scoping (#22) and modal/a11y bundle contracts (#28)', async () => {
+      // human_vs_agent: human token scoped to human seat (409 on agent turn); active/creator token succeeds (200)
+      const hva = (await req('POST', '/api/games', {
+        mode: 'human_vs_agent',
+        agentSide: 'black',
+        humanName: 'OvHumanW',
+        agentName: 'OvAgentB',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${hva.id}/move`, { move: 'e4' }, { 'x-seat-token': hva.humanToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${hva.id}/move`, { move: 'e5' }, { 'x-seat-token': hva.humanToken })).status, 409);
+      assert.strictEqual((await req('POST', `/api/games/${hva.id}/move`, { move: 'e5' }, { 'x-seat-token': hva.blackToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${hva.id}/move`, { move: 'Nf3' }, { 'x-seat-token': hva.humanToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${hva.id}/move`, { move: 'Nc6' }, { 'x-seat-token': hva.creatorToken })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${hva.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      // human_vs_engine: human token rejected on engine turn (409); creatorToken override succeeds (200)
+      const hve = (await req('POST', '/api/games', {
+        mode: 'human_vs_engine',
+        humanSide: 'white',
+        humanName: 'OvHumanEng',
+        engineLevel: 'master',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${hve.id}/move`, { move: 'e4' }, { 'x-seat-token': hve.humanToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${hve.id}/move`, { move: 'e5' }, { 'x-seat-token': hve.humanToken })).status, 409);
+      assert.strictEqual((await req('POST', `/api/games/${hve.id}/move`, { move: 'e5' }, { 'x-seat-token': hve.creatorToken })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      // Verify hashed frontend assets expose focus-trap, override, promotion Tab trap, and live announcements
+      const home = await req('GET', '/');
+      const appUrl = home.text.match(/src="(\/js\/app\.[0-9a-f]{10}\.js)"/)?.[1];
+      const boardUrl = home.text.match(/src="(\/js\/board\.[0-9a-f]{10}\.js)"/)?.[1];
+      assert.ok(appUrl && boardUrl, 'Expected hashed app.js and board.js references');
+
+      const appJs = (await req('GET', appUrl)).text;
+      assert.ok(appJs.includes('function trapFocus('), 'app.js must define trapFocus helper');
+      assert.ok(appJs.includes('overrideMode && hasControlToken()'), 'app.js onMove must branch on overrideMode');
+      assert.ok(appJs.includes('tokens?.[activeSide] || tokens?.creator'), 'app.js override must prefer active seat token or creator token');
+      assert.ok(appJs.includes('offered a draw.'), 'app.js must announce draw offers');
+      assert.ok(appJs.includes('declined the draw offer.'), 'app.js must announce draw declines');
+      assert.ok(appJs.includes('Takeback:'), 'app.js must announce takebacks');
+      assert.ok(appJs.includes('Premove queued:'), 'app.js must announce premove queued');
+      assert.ok(appJs.includes('Premove cancelled.'), 'app.js must announce premove cancelled');
+
+      const boardJs = (await req('GET', boardUrl)).text;
+      assert.ok(boardJs.includes('askPromotion('), 'board.js must define askPromotion');
+      assert.ok(boardJs.includes("e.key === 'Tab'"), 'board.js askPromotion must trap Tab');
+      assert.ok(boardJs.includes('_activePromoCancel'), 'board.js must track active promo dialog cleanup');
+      assert.ok(boardJs.includes('e.preventDefault();\n            this.attemptMove(this.selectedSq, sq);'), 'board.js click-to-move must prevent pointerdown focus shift from stealing promotion focus');
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {
