@@ -545,7 +545,7 @@ function buildPublicGame(game, includeTokens = false) {
     endReason: game.endReason,
     winner: game.winner,
     fen: game.fen,
-    startFen: game.initialFen || game.startFen || STANDARD_START_FEN,
+    startFen: game.startFen || game.initialFen || STANDARD_START_FEN,
     unrated: Boolean(game.unrated),
     pgn: game.pgn,
     turn: game.turn,
@@ -585,7 +585,7 @@ function buildCompactState(game) {
     moveNumber: Math.floor(game.moveHistory.length / 2) + 1,
     ply: game.moveHistory.length,
     fen: game.fen,
-    startFen: game.initialFen || game.startFen || STANDARD_START_FEN,
+    startFen: game.startFen || game.initialFen || STANDARD_START_FEN,
     unrated: Boolean(game.unrated),
     ascii: meta.ascii,
     inCheck: meta.inCheck,
@@ -992,8 +992,18 @@ app.post('/api/games', rlCreate, (req, res) => {
   const engineLevel = LEVELS[body.engineLevel] ? body.engineLevel : 'club';
   const tc = TIME_CONTROLS[body.timeControl] || TIME_CONTROLS.unlimited;
 
+  const hasFen = body.fen !== undefined && body.fen !== null && !(typeof body.fen === 'string' && body.fen.trim() === '');
+  const hasPgn = body.pgn !== undefined && body.pgn !== null && !(typeof body.pgn === 'string' && body.pgn.trim() === '');
+  if (hasFen && hasPgn) {
+    return res.status(400).json({ error: 'Cannot specify both fen and pgn; provide only one starting input' });
+  }
+
   let startFen = null;
-  if (body.fen !== undefined && body.fen !== null && !(typeof body.fen === 'string' && body.fen.trim() === '')) {
+  let currentFen = null;
+  let importedHistory = null;
+  let forceUnrated = false;
+
+  if (hasFen) {
     if (typeof body.fen !== 'string') {
       return res.status(400).json({ error: 'Invalid FEN: expected a string' });
     }
@@ -1011,7 +1021,80 @@ app.post('/api/games', rlCreate, (req, res) => {
     if (parsed.isCheckmate() || parsed.isStalemate()) {
       return res.status(400).json({ error: 'Invalid starting FEN: position is already finished (checkmate or stalemate)' });
     }
+    if (parsed.isInsufficientMaterial()) {
+      return res.status(400).json({ error: 'Invalid starting FEN: position is already drawn (insufficient material)' });
+    }
+    if (parsed.isDrawByFiftyMoves()) {
+      return res.status(400).json({ error: 'Invalid starting FEN: position is already drawn (50-move rule)' });
+    }
     startFen = parsed.fen();
+    currentFen = startFen;
+  }
+
+  if (hasPgn) {
+    if (typeof body.pgn !== 'string') {
+      return res.status(400).json({ error: 'Invalid PGN: expected a string' });
+    }
+    if (Buffer.byteLength(body.pgn, 'utf8') > 32 * 1024) {
+      return res.status(400).json({ error: 'Invalid PGN: exceeds 32KB size limit' });
+    }
+    const candidatePgn = body.pgn.trim();
+    const parsed = new Chess();
+    try {
+      parsed.loadPgn(candidatePgn);
+    } catch (err) {
+      const detail = String(err.message || 'could not parse PGN').replace(/^Invalid PGN:\s*/i, '');
+      return res.status(400).json({ error: `Invalid PGN: ${detail}` });
+    }
+    const headers = parsed.getHeaders ? parsed.getHeaders() : {};
+    if (['1-0', '0-1', '1/2-1/2'].includes(headers.Result)) {
+      return res.status(400).json({ error: `Invalid starting PGN: game is already finished (result ${headers.Result})` });
+    }
+    if (parsed.isCheckmate() || parsed.isStalemate()) {
+      return res.status(400).json({ error: 'Invalid starting PGN: game is already finished (checkmate or stalemate)' });
+    }
+    if (parsed.isInsufficientMaterial()) {
+      return res.status(400).json({ error: 'Invalid starting PGN: game is already finished (insufficient material draw)' });
+    }
+    if (parsed.isDrawByFiftyMoves()) {
+      return res.status(400).json({ error: 'Invalid starting PGN: game is already finished (50-move rule draw)' });
+    }
+    if (parsed.isThreefoldRepetition()) {
+      return res.status(400).json({ error: 'Invalid starting PGN: game is already finished (threefold repetition draw)' });
+    }
+
+    const verboseMoves = parsed.history({ verbose: true });
+    startFen = verboseMoves.length > 0 ? verboseMoves[0].before : parsed.fen();
+    currentFen = parsed.fen();
+    forceUnrated = true;
+
+    const nowIso = new Date().toISOString();
+    let prevEval = evaluateFenFast(startFen);
+    importedHistory = verboseMoves.map((m, idx) => {
+      const evalCpWhite = evaluateFenFast(m.after);
+      const quality = classifyMoveQuality(prevEval, evalCpWhite, m.color);
+      prevEval = evalCpWhite;
+      return {
+        ply: idx + 1,
+        san: m.san,
+        uci: m.from + m.to + (m.promotion || ''),
+        from: m.from,
+        to: m.to,
+        color: m.color,
+        piece: m.piece,
+        captured: m.captured || null,
+        promotion: m.promotion || null,
+        flags: m.flags,
+        fen: m.after,
+        thought: '',
+        confidence: null,
+        thinkTimeMs: 0,
+        evalCpWhite,
+        quality,
+        inCheck: m.san.includes('+') || m.san.includes('#'),
+        timestamp: nowIso,
+      };
+    });
   }
 
   let agentSide = ['white', 'black', 'random'].includes(body.agentSide) ? body.agentSide : 'white';
@@ -1077,7 +1160,10 @@ app.post('/api/games', rlCreate, (req, res) => {
     white: seatCfg.white,
     black: seatCfg.black,
     unlisted,
-    ...(startFen ? { fen: startFen } : {}),
+    ...(startFen ? { startFen } : {}),
+    ...(currentFen ? { fen: currentFen } : {}),
+    ...(importedHistory ? { moveHistory: importedHistory } : {}),
+    ...(forceUnrated ? { unrated: true } : {}),
   });
 
   // Keep engine level metadata per side if set
@@ -1520,7 +1606,7 @@ app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   }
 
   const prev = game.moveHistory[game.moveHistory.length - 1];
-  const startFen = game.initialFen || game.startFen || STANDARD_START_FEN;
+  const startFen = game.startFen || game.initialFen || STANDARD_START_FEN;
   game.fen = prev ? prev.fen : startFen;
   game.turn = game.fen.split(' ')[1] || 'w';
   game.status = 'active';

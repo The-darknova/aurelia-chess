@@ -403,10 +403,12 @@
           </div>
           <div class="field">
             <label>Time Control</label>
-            <div class="seg-group" id="nm-tc">
-              <button class="seg-btn active" data-val="unlimited">Unlimited</button>
-              <button class="seg-btn" data-val="blitz">3+2</button>
-              <button class="seg-btn" data-val="rapid">10+5</button>
+            <div class="seg-group" id="nm-tc" style="flex-wrap:wrap;">
+              <button class="seg-btn active" data-val="unlimited" style="flex:1 0 auto;white-space:nowrap;">Unlimited</button>
+              <button class="seg-btn" data-val="bullet" style="flex:1 0 auto;white-space:nowrap;">1+1</button>
+              <button class="seg-btn" data-val="blitz" style="flex:1 0 auto;white-space:nowrap;">3+2</button>
+              <button class="seg-btn" data-val="rapid" style="flex:1 0 auto;white-space:nowrap;">10+5</button>
+              <button class="seg-btn" data-val="classical" style="flex:1 0 auto;white-space:nowrap;">30+0</button>
             </div>
           </div>
           <details class="fen-collapse" id="nm-fen-details">
@@ -415,6 +417,14 @@
               <label for="nm-fen">Starting FEN</label>
               <input type="text" id="nm-fen" placeholder="e.g. 4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1" autocomplete="off" spellcheck="false" aria-describedby="nm-fen-feedback" />
               <div class="fen-feedback" id="nm-fen-feedback" role="status" aria-live="polite">Leave blank for the standard opening position.</div>
+            </div>
+          </details>
+          <details class="fen-collapse" id="nm-pgn-details">
+            <summary class="fen-summary" id="nm-pgn-summary">Import PGN <span class="fen-summary-meta">(Optional · Unrated)</span></summary>
+            <div class="fen-collapse-body field">
+              <label for="nm-pgn">PGN Text</label>
+              <textarea id="nm-pgn" rows="4" placeholder="e.g. 1. e4 e5 2. Nf3 Nc6" autocomplete="off" spellcheck="false" aria-describedby="nm-pgn-feedback" style="width:100%;padding:10px 13px;border-radius:var(--radius-xs);background:var(--bg-inset);border:1px solid var(--border-default);color:var(--text-primary);font-family:var(--font-mono);font-size:0.78rem;outline:none;resize:vertical;min-height:84px;"></textarea>
+              <div class="fen-feedback" id="nm-pgn-feedback" role="status" aria-live="polite">Leave blank to start fresh. Mutually exclusive with custom FEN.</div>
             </div>
           </details>
           <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
@@ -461,55 +471,157 @@
     const fenInput = modalRoot.querySelector('#nm-fen');
     const fenFeedback = modalRoot.querySelector('#nm-fen-feedback');
     const fenSummary = modalRoot.querySelector('#nm-fen-summary');
+    const pgnInput = modalRoot.querySelector('#nm-pgn');
+    const pgnFeedback = modalRoot.querySelector('#nm-pgn-feedback');
+    const pgnSummary = modalRoot.querySelector('#nm-pgn-summary');
     const startBtn = modalRoot.querySelector('#nm-start');
 
     const validateFenField = () => {
-      const raw = fenInput.value.trim();
+      const rawFen = fenInput.value.trim();
+      const rawPgn = pgnInput.value.trim();
       fenFeedback.classList.remove('valid', 'invalid');
+      pgnFeedback.classList.remove('valid', 'invalid');
       fenInput.removeAttribute('aria-invalid');
+      pgnInput.removeAttribute('aria-invalid');
+      pgnInput.style.borderColor = '';
       startBtn.disabled = false;
       fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta">(Optional · Unrated)</span>';
-      if (!raw) {
+      pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta">(Optional · Unrated)</span>';
+
+      if (rawFen && rawPgn) {
+        const msg = 'Choose either a custom starting FEN or a PGN import, not both.';
+        fenFeedback.classList.add('invalid');
+        pgnFeedback.classList.add('invalid');
+        fenFeedback.textContent = msg;
+        pgnFeedback.textContent = msg;
+        fenInput.setAttribute('aria-invalid', 'true');
+        pgnInput.setAttribute('aria-invalid', 'true');
+        pgnInput.style.borderColor = 'var(--crimson)';
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Conflict)</span>';
+        pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta invalid">(Conflict)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null, pgn: null, target: 'pgn' };
+      }
+
+      let fenResult = null;
+      if (!rawFen) {
         fenFeedback.textContent = 'Leave blank for the standard opening position.';
-        return { ok: true, fen: null };
-      }
-      if (!window.Chess) {
+      } else if (!window.Chess) {
         fenFeedback.textContent = 'Chess validator loading...';
-        return { ok: true, fen: raw };
-      }
-      let parsed;
-      try {
-        parsed = new window.Chess(raw);
-      } catch (err) {
-        const detail = String(err.message || 'could not parse position').replace(/^Invalid FEN:\s*/i, '');
-        fenFeedback.classList.add('invalid');
-        fenFeedback.textContent = `Invalid FEN: ${detail}`;
-        fenInput.setAttribute('aria-invalid', 'true');
-        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
-        startBtn.disabled = true;
-        return { ok: false, fen: null };
-      }
-      if (parsed.isCheckmate() || parsed.isStalemate()) {
-        fenFeedback.classList.add('invalid');
-        fenFeedback.textContent = 'Invalid starting FEN: position is already finished (checkmate or stalemate).';
-        fenInput.setAttribute('aria-invalid', 'true');
-        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
-        startBtn.disabled = true;
-        return { ok: false, fen: null };
-      }
-      const canonical = parsed.fen();
-      fenFeedback.classList.add('valid');
-      fenInput.setAttribute('aria-invalid', 'false');
-      if (canonical === START_FEN) {
-        fenFeedback.textContent = 'Valid standard starting position (rated).';
+        fenResult = rawFen;
       } else {
-        const stm = parsed.turn() === 'w' ? 'White' : 'Black';
-        fenFeedback.textContent = `Valid custom position (${stm} to move · unrated).`;
-        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta valid">(Custom · Unrated)</span>';
+        let parsed;
+        try {
+          parsed = new window.Chess(rawFen);
+        } catch (err) {
+          const detail = String(err.message || 'could not parse position').replace(/^Invalid FEN:\s*/i, '');
+          fenFeedback.classList.add('invalid');
+          fenFeedback.textContent = `Invalid FEN: ${detail}`;
+          fenInput.setAttribute('aria-invalid', 'true');
+          fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'fen' };
+        }
+        if (parsed.isCheckmate() || parsed.isStalemate()) {
+          fenFeedback.classList.add('invalid');
+          fenFeedback.textContent = 'Invalid starting FEN: position is already finished (checkmate or stalemate).';
+          fenInput.setAttribute('aria-invalid', 'true');
+          fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'fen' };
+        }
+        if (parsed.isInsufficientMaterial()) {
+          fenFeedback.classList.add('invalid');
+          fenFeedback.textContent = 'Invalid starting FEN: position is already drawn (insufficient material).';
+          fenInput.setAttribute('aria-invalid', 'true');
+          fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'fen' };
+        }
+        if (parsed.isDrawByFiftyMoves()) {
+          fenFeedback.classList.add('invalid');
+          fenFeedback.textContent = 'Invalid starting FEN: position is already drawn (50-move rule).';
+          fenInput.setAttribute('aria-invalid', 'true');
+          fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'fen' };
+        }
+        const canonical = parsed.fen();
+        fenFeedback.classList.add('valid');
+        fenInput.setAttribute('aria-invalid', 'false');
+        if (canonical === START_FEN) {
+          fenFeedback.textContent = 'Valid standard starting position (rated).';
+        } else {
+          const stm = parsed.turn() === 'w' ? 'White' : 'Black';
+          fenFeedback.textContent = `Valid custom position (${stm} to move · unrated).`;
+          fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta valid">(Custom · Unrated)</span>';
+        }
+        fenResult = canonical;
       }
-      return { ok: true, fen: canonical };
+
+      let pgnResult = null;
+      if (!rawPgn) {
+        pgnFeedback.textContent = 'Leave blank to start fresh. Mutually exclusive with custom FEN.';
+      } else if (new TextEncoder().encode(pgnInput.value).length > 32 * 1024) {
+        pgnFeedback.classList.add('invalid');
+        pgnFeedback.textContent = 'Invalid PGN: exceeds 32KB size limit.';
+        pgnInput.setAttribute('aria-invalid', 'true');
+        pgnInput.style.borderColor = 'var(--crimson)';
+        pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta invalid">(Too large)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null, pgn: null, target: 'pgn' };
+      } else if (!window.Chess) {
+        pgnFeedback.textContent = 'Chess validator loading...';
+        pgnResult = rawPgn;
+      } else {
+        const parsed = new window.Chess();
+        try {
+          parsed.loadPgn(rawPgn);
+        } catch (err) {
+          const detail = String(err.message || 'could not parse PGN').replace(/^Invalid PGN:\s*/i, '');
+          pgnFeedback.classList.add('invalid');
+          pgnFeedback.textContent = `Invalid PGN: ${detail}`;
+          pgnInput.setAttribute('aria-invalid', 'true');
+          pgnInput.style.borderColor = 'var(--crimson)';
+          pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'pgn' };
+        }
+        const headers = parsed.getHeaders ? parsed.getHeaders() : {};
+        let invalidReason = null;
+        if (['1-0', '0-1', '1/2-1/2'].includes(headers.Result)) {
+          invalidReason = `Invalid starting PGN: game is already finished (result ${headers.Result}).`;
+        } else if (parsed.isCheckmate() || parsed.isStalemate()) {
+          invalidReason = 'Invalid starting PGN: game is already finished (checkmate or stalemate).';
+        } else if (parsed.isInsufficientMaterial()) {
+          invalidReason = 'Invalid starting PGN: game is already finished (insufficient material draw).';
+        } else if (parsed.isDrawByFiftyMoves()) {
+          invalidReason = 'Invalid starting PGN: game is already finished (50-move rule draw).';
+        } else if (parsed.isThreefoldRepetition()) {
+          invalidReason = 'Invalid starting PGN: game is already finished (threefold repetition draw).';
+        }
+        if (invalidReason) {
+          pgnFeedback.classList.add('invalid');
+          pgnFeedback.textContent = invalidReason;
+          pgnInput.setAttribute('aria-invalid', 'true');
+          pgnInput.style.borderColor = 'var(--crimson)';
+          pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta invalid">(Invalid)</span>';
+          startBtn.disabled = true;
+          return { ok: false, fen: null, pgn: null, target: 'pgn' };
+        }
+        const plyCount = parsed.history().length;
+        const stm = parsed.turn() === 'w' ? 'White' : 'Black';
+        pgnFeedback.classList.add('valid');
+        pgnInput.setAttribute('aria-invalid', 'false');
+        pgnFeedback.textContent = `Valid PGN (${plyCount} ${plyCount === 1 ? 'ply' : 'plies'} · ${stm} to move · unrated).`;
+        pgnSummary.innerHTML = 'Import PGN <span class="fen-summary-meta valid">(Loaded · Unrated)</span>';
+        pgnResult = rawPgn;
+      }
+
+      return { ok: true, fen: fenResult, pgn: pgnResult, target: null };
     };
     fenInput.addEventListener('input', validateFenField);
+    pgnInput.addEventListener('input', validateFenField);
     if (!window.Chess) {
       waitForChess().then(() => {
         if (modalRoot.contains(fenInput)) validateFenField();
@@ -519,8 +631,13 @@
     startBtn.onclick = async () => {
       const check = validateFenField();
       if (!check.ok) {
-        modalRoot.querySelector('#nm-fen-details').open = true;
-        fenInput.focus();
+        if (check.target === 'pgn') {
+          modalRoot.querySelector('#nm-pgn-details').open = true;
+          pgnInput.focus();
+        } else {
+          modalRoot.querySelector('#nm-fen-details').open = true;
+          fenInput.focus();
+        }
         return;
       }
       const btn = startBtn;
@@ -538,6 +655,7 @@
           unlisted,
         };
         if (check.fen) payload.fen = check.fen;
+        if (check.pgn) payload.pgn = check.pgn;
         const res = await api('/api/games', {
           method: 'POST',
           body: JSON.stringify(payload),
