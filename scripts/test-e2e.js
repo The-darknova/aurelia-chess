@@ -1731,6 +1731,9 @@ async function runTests() {
         ['[SetUp "1"]\n[FEN "4k3/8/8/8/8/8/3R4/4K3 w - - 100 60"]\n\n*', /50-move/i],
         ['1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8', /threefold repetition/i],
         ['1. e4 e5 1-0', /finished.*1-0/i],
+        ['[Result "1-0 "]\n\n1. e4 e5', /finished.*1-0/i],
+        ['[Result " 1/2-1/2 "]\n\n1. e4 e5', /finished.*1\/2-1\/2/i],
+        ['[Result "1-0"]\n\n1. e4 e5 *', /finished.*1-0/i],
         ['[Result "1/2-1/2"]\n\n1. e4 e5', /finished.*1\/2-1\/2/i],
       ];
       for (const [pgn, re] of badPgns) {
@@ -1860,6 +1863,9 @@ async function runTests() {
       assert.strictEqual(spec.components.schemas.Game.properties.startFen.type, 'string');
       assert.strictEqual(spec.components.schemas.Game.properties.unrated.type, 'boolean');
       assert.ok(spec.paths['/api/games/{id}/events'].get.responses['200'].content['text/event-stream']);
+      const moveSchema = spec.paths['/api/games/{id}/move'].post.requestBody.content['application/json'].schema;
+      assert.strictEqual(moveSchema.required, undefined);
+      assert.ok(Array.isArray(moveSchema.anyOf) && moveSchema.anyOf.length === 2);
 
       // CLI harness smoke tests
       const cli = (args) => JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'harness', 'play_cli.js'), ...args], {
@@ -1906,6 +1912,13 @@ async function runTests() {
       assert.strictEqual(accepted.endReason, 'draw_agreement');
 
       assert.strictEqual((await req('DELETE', `/api/games/${created.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      // CLI human_vs_engine --side black sets humanSide='black'
+      const hve = cli(['create', '--mode', 'human_vs_engine', '--side', 'black', '--unlisted']);
+      assert.strictEqual(hve.humanSide, 'black');
+      assert.strictEqual(hve.agentSide, null);
+      assert.strictEqual(hve.unlisted, true);
+      assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
     const elapsed = Math.round(performance.now() - t0);

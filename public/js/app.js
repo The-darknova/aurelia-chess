@@ -588,9 +588,13 @@
           return { ok: false, fen: null, pgn: null, target: 'pgn' };
         }
         const headers = parsed.getHeaders ? parsed.getHeaders() : {};
+        const rawResultMatch = rawPgn.match(/^\[Result\s+"([^"]*)"\]\s*$/im);
+        const rawResultHeader = rawResultMatch ? rawResultMatch[1].trim() : '';
+        const pgnResultHeader = String(headers.Result || '').trim();
+        const finishedResult = ['1-0', '0-1', '1/2-1/2'].find((r) => r === pgnResultHeader || r === rawResultHeader);
         let invalidReason = null;
-        if (['1-0', '0-1', '1/2-1/2'].includes(headers.Result)) {
-          invalidReason = `Invalid starting PGN: game is already finished (result ${headers.Result}).`;
+        if (finishedResult) {
+          invalidReason = `Invalid starting PGN: game is already finished (result ${finishedResult}).`;
         } else if (parsed.isCheckmate() || parsed.isStalemate()) {
           invalidReason = 'Invalid starting PGN: game is already finished (checkmate or stalemate).';
         } else if (parsed.isInsufficientMaterial()) {

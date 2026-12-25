@@ -1047,8 +1047,12 @@ app.post('/api/games', rlCreate, (req, res) => {
       return res.status(400).json({ error: `Invalid PGN: ${detail}` });
     }
     const headers = parsed.getHeaders ? parsed.getHeaders() : {};
-    if (['1-0', '0-1', '1/2-1/2'].includes(headers.Result)) {
-      return res.status(400).json({ error: `Invalid starting PGN: game is already finished (result ${headers.Result})` });
+    const rawResultMatch = candidatePgn.match(/^\[Result\s+"([^"]*)"\]\s*$/im);
+    const rawResultHeader = rawResultMatch ? rawResultMatch[1].trim() : '';
+    const pgnResultHeader = String(headers.Result || '').trim();
+    const finishedResult = ['1-0', '0-1', '1/2-1/2'].find((r) => r === pgnResultHeader || r === rawResultHeader);
+    if (finishedResult) {
+      return res.status(400).json({ error: `Invalid starting PGN: game is already finished (result ${finishedResult})` });
     }
     if (parsed.isCheckmate() || parsed.isStalemate()) {
       return res.status(400).json({ error: 'Invalid starting PGN: game is already finished (checkmate or stalemate)' });
@@ -1064,6 +1068,9 @@ app.post('/api/games', rlCreate, (req, res) => {
     }
 
     const verboseMoves = parsed.history({ verbose: true });
+    if (verboseMoves.length > 600) {
+      return res.status(400).json({ error: 'Invalid PGN: exceeds maximum length of 600 plies' });
+    }
     startFen = verboseMoves.length > 0 ? verboseMoves[0].before : parsed.fen();
     currentFen = parsed.fen();
     forceUnrated = true;

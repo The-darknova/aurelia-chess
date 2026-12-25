@@ -67,15 +67,20 @@ Commands:
 
   switch (cmd) {
     case 'create': {
+      const mode = flags.mode || 'agent_vs_engine';
       const payload = {
-        mode: flags.mode || 'agent_vs_engine',
-        agentSide: flags.side || 'white',
+        mode,
         agentName: flags.name || 'CLI Agent',
         agentModel: flags.model || 'CLI Harness',
         engineLevel: flags.level || 'club',
         timeControl: flags.tc || 'unlimited',
         unlisted: flags.unlisted === 'true' || flags.unlisted === '1',
       };
+      if (mode === 'human_vs_engine') {
+        payload.humanSide = flags.side || 'white';
+      } else {
+        payload.agentSide = flags.side || 'white';
+      }
       if (flags.fen) payload.fen = flags.fen;
       const data = await req('/api/games', {
         method: 'POST',

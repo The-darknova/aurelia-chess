@@ -431,7 +431,7 @@ function buildOpenApiSpec(baseUrl) {
               'application/json': {
                 schema: {
                   type: 'object',
-                  required: ['move'],
+                  anyOf: [{ required: ['move'] }, { required: ['from', 'to'] }],
                   properties: {
                     move: { type: 'string', description: 'SAN (e.g. Nf3) or UCI (e.g. g1f3)' },
                     from: { type: 'string' },
