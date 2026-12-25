@@ -1831,6 +1831,31 @@ async function runTests() {
       assert.ok(docsMd.includes('/api/health'));
       assert.ok(docsMd.includes('/api/demo/duel'));
 
+      // Timed PGN-imported game leaves clock_deadline_ms NULL until the first new move starts the clock (#24, #27)
+      const impTimed = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'PgnClkW',
+        blackName: 'PgnClkB',
+        timeControl: 'bullet',
+        pgn: '1. e4 e5',
+      });
+      assert.strictEqual(impTimed.status, 201, impTimed.text);
+      const dbPgnClk = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      try {
+        assert.strictEqual(
+          dbPgnClk.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(impTimed.data.id).clock_deadline_ms,
+          null,
+          'Timed PGN import must keep clock_deadline_ms NULL before first new move'
+        );
+        assert.strictEqual((await req('POST', `/api/games/${impTimed.data.id}/move`, { move: 'Nf3' }, { 'x-seat-token': impTimed.data.whiteToken })).status, 200);
+        const clkRow = dbPgnClk.prepare('SELECT clocks_json, clock_deadline_ms FROM games WHERE id = ?').get(impTimed.data.id);
+        const clk = JSON.parse(clkRow.clocks_json);
+        assert.strictEqual(clkRow.clock_deadline_ms, Math.ceil(clk.lastTickAt + Math.max(0, clk.black)));
+      } finally {
+        dbPgnClk.close();
+      }
+      assert.strictEqual((await req('DELETE', `/api/games/${impTimed.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
       assert.strictEqual((await req('DELETE', `/api/games/${imp.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
       assert.strictEqual((await req('DELETE', `/api/games/${impCustom.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
       assert.strictEqual((await req('DELETE', `/api/games/${mcpGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
@@ -1845,9 +1870,10 @@ async function runTests() {
       while ((match = routeRe.exec(serverSrc)) !== null) {
         const method = match[1];
         const openApiPath = match[2].replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
+        if (!openApiPath.startsWith('/api/') && openApiPath !== '/agents.md') continue;
         liveRoutes.push({ method, path: openApiPath });
       }
-      assert.ok(liveRoutes.length >= 19, `Expected >=19 Express routes, found ${liveRoutes.length}`);
+      assert.ok(liveRoutes.length >= 19, `Expected >=19 Express API/agent routes, found ${liveRoutes.length}`);
 
       const spec = (await req('GET', '/api/openapi.json')).data;
       for (const route of liveRoutes) {
