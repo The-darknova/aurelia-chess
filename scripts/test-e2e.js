@@ -1948,7 +1948,109 @@ async function runTests() {
       assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
-    // 24. Issue #38: SEO/HTML rate limiting, caching/freshness, unlisted index migration, timeout-before-meta, title dedup
+    // 24. Issue #36: OpenAPI schema and /agents.md document deletion and timeout contracts
+    await step('OpenAPI schema and /agents.md align with game deletion and timeout contracts (#36)', async () => {
+      const specRes = await req('GET', '/api/openapi.json');
+      assert.strictEqual(specRes.status, 200);
+      const spec = specRes.data;
+      assert.strictEqual(spec.openapi, '3.0.3');
+
+      const summarySchema = spec.components.schemas.GameSummary.properties;
+      assert.deepStrictEqual(summarySchema.status.enum, ['waiting', 'active', 'finished', 'deleted']);
+      assert.match(summarySchema.status.description, /lobby:update/i);
+      assert.strictEqual(summarySchema.deleted.type, 'boolean');
+      assert.ok(!spec.components.schemas.Game.properties.status.enum.includes('deleted'));
+      assert.ok(!spec.components.schemas.CompactState.properties.status.enum.includes('deleted'));
+
+      const wait404 = spec.paths['/api/games/{id}/wait'].post.responses['404'];
+      assert.match(wait404.description, /deleted/i);
+      const wait404Schema = wait404.content['application/json'].schema;
+      assert.deepStrictEqual(wait404Schema.required, ['error']);
+      assert.strictEqual(wait404Schema.properties.error.type, 'string');
+      assert.strictEqual(wait404Schema.properties.id.type, 'string');
+      assert.strictEqual(wait404Schema.properties.deleted.type, 'boolean');
+
+      for (const endpoint of ['/api/games/{id}/resign', '/api/games/{id}/draw']) {
+        const resp400 = spec.paths[endpoint].post.responses['400'];
+        assert.match(resp400.description, /clock/i);
+        assert.match(resp400.description, /timeout/i);
+        const schema = resp400.content['application/json'].schema;
+        assert.deepStrictEqual(schema.required, ['error']);
+        assert.strictEqual(schema.properties.error.type, 'string');
+        assert.deepStrictEqual(schema.properties.result.enum, ['1-0', '0-1']);
+        assert.deepStrictEqual(schema.properties.endReason.enum, ['timeout']);
+        assert.strictEqual(schema.properties.game.$ref, '#/components/schemas/Game');
+      }
+      assert.match(spec.paths['/api/games/{id}/resign'].post.responses['400'].description, /already finished/i);
+      assert.match(spec.paths['/api/games/{id}/draw'].post.responses['400'].description, /invalid action/i);
+      assert.match(spec.paths['/api/games/{id}/draw'].post.responses['400'].description, /no opposing offer/i);
+
+      const eventsDesc = spec.paths['/api/games/{id}/events'].get.responses['200'].description;
+      for (const ev of ['game:init', 'game:move', 'game:update', 'game:thinking', 'board:annotate', 'game:deleted']) {
+        assert.ok(eventsDesc.includes(ev), `SSE description missing ${ev}`);
+      }
+      assert.ok(eventsDesc.includes('{ id, deleted: true }'), 'SSE description must include game:deleted payload shape');
+
+      for (const docPath of ['/agents.md', '/api/agents/docs']) {
+        const docRes = await req('GET', docPath);
+        assert.strictEqual(docRes.status, 200);
+        const md = docRes.text;
+        for (const snippet of ['game:deleted', 'lobby:update', 'summary.status: "deleted"', '404', '"deleted": true', '/api/games/{id}/resign', '/api/games/{id}/draw', 'endReason: "timeout"']) {
+          assert.ok(md.includes(snippet), `${docPath} missing ${snippet}`);
+        }
+      }
+    });
+
+    // 25. Issue #35: Resign clears drawOffer and DELETE emits UI deletion WS payloads
+    await step('Resign clears drawOffer and DELETE emits UI deletion WS payloads (#35)', async () => {
+      const g = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'ResignDrawW', blackName: 'ResignDrawB' })).data;
+      const offer = await req('POST', `/api/games/${g.id}/draw`, { action: 'offer' }, { 'x-seat-token': g.whiteToken });
+      assert.strictEqual(offer.status, 200);
+      assert.strictEqual(offer.data.game.drawOffer, 'white');
+
+      const resign = await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.whiteToken });
+      assert.strictEqual(resign.status, 200);
+      assert.strictEqual(resign.data.game.status, 'finished');
+      assert.strictEqual(resign.data.game.endReason, 'resignation');
+      assert.strictEqual(resign.data.game.drawOffer, null, 'Resignation must clear drawOffer in response');
+
+      const reread = await req('GET', `/api/games/${g.id}`);
+      assert.strictEqual(reread.status, 200);
+      assert.strictEqual(reread.data.drawOffer, null, 'Cleared drawOffer must persist on GET /api/games/:id');
+      const rereadState = await req('GET', `/api/games/${g.id}/state`);
+      assert.strictEqual(rereadState.status, 200);
+      assert.strictEqual(rereadState.data.drawOffer, null, 'Cleared drawOffer must persist on GET /api/games/:id/state');
+
+      const gameWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${g.id}`);
+      const lobbyWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const gameEvents = [];
+      const lobbyEvents = [];
+      gameWs.on('message', (raw) => gameEvents.push(JSON.parse(raw.toString())));
+      lobbyWs.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      try {
+        await Promise.all([
+          new Promise((resolve, reject) => { gameWs.once('open', resolve); gameWs.once('error', reject); }),
+          new Promise((resolve, reject) => { lobbyWs.once('open', resolve); lobbyWs.once('error', reject); }),
+        ]);
+
+        assert.strictEqual((await req('DELETE', `/api/games/${g.id}`, null, { 'x-game-token': g.creatorToken })).status, 200);
+        await new Promise((r) => setTimeout(r, 120));
+
+        assert.ok(
+          gameEvents.some((m) => m.event === 'game:deleted' && m.gameId === g.id && m.payload?.id === g.id && m.payload?.deleted === true),
+          'Game WS must emit game:deleted with payload.id and deleted=true'
+        );
+        assert.ok(
+          lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === g.id && m.payload?.id === g.id && m.payload?.deleted === true && m.payload?.summary?.status === 'deleted'),
+          'Lobby WS must emit lobby:update deletion payload with payload.id, deleted=true, and summary.status=deleted'
+        );
+      } finally {
+        gameWs.close();
+        lobbyWs.close();
+      }
+    });
+
+    // 26. Issue #38: SEO/HTML rate limiting, caching/freshness, unlisted index migration, timeout-before-meta, title dedup
     await step('SEO/HTML rlRead, ETag/gzip cache, mutation freshness, unlisted index migration, timeout meta, title dedup (#38)', async () => {
       // A. Rate-limiting (429 + Retry-After) on SEO/HTML routes without breaking normal flows
       await stopServer(proc.child);
@@ -2209,7 +2311,7 @@ async function runTests() {
       assert.strictEqual((await req('DELETE', `/api/games/${gHtmlUnlExp.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
-    // 25. Issue #39: Async worker-offloaded PGN evaluation (400-600 ply parity + non-blocking /api/health)
+    // 27. Issue #39: Async worker-offloaded PGN evaluation (400-600 ply parity + non-blocking /api/health)
     await step('Async PGN import evaluation parity and event-loop responsiveness (#39)', async () => {
       // Build a deterministic legal 440-ply PGN with zero threefold repetition and zero 50-move draw
       const targetPlies = 440;
