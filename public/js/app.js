@@ -495,6 +495,7 @@
 
   // ---------- HOME VIEW ----------
   async function renderHome() {
+    document.title = 'Aurelia Chess - Chess Against a Different Mind';
     await waitForChess();
     appEl.innerHTML = `
       <div class="container view-fade">
@@ -790,6 +791,7 @@
     try {
       game = await api(`/api/games/${encodeURIComponent(gameId)}`);
     } catch (err) {
+      document.title = 'Match Not Found - Aurelia Chess';
       appEl.innerHTML = `<div class="container view-fade" style="text-align:center;padding-top:90px;">
         <h1 class="hero-title" style="font-size:2.8rem;">Match not found</h1>
         <p style="color:var(--text-secondary);margin:14px 0 24px;">The game ID <code>${esc(gameId)}</code> could not be loaded.</p>
@@ -797,6 +799,8 @@
       </div>`;
       return;
     }
+
+    document.title = `${game.title} - Aurelia Chess`;
 
     let viewPly = game.moveHistory.length; // follow live end by default
     let activeTab = 'moves';
@@ -1491,6 +1495,7 @@
 
   // ---------- CONNECT YOUR AGENT HUB (/connect) ----------
   function renderConnect() {
+    document.title = 'Connect Agent - Aurelia Chess';
     const baseUrl = window.location.origin;
     const params = new URLSearchParams(window.location.search);
     const initialOpponent = params.get('mode') === 'agent_vs_agent' ? 'agent' : 'engine';
@@ -1920,6 +1925,7 @@ while True:
 
   // ---------- RANKINGS VIEW ----------
   async function renderRankings() {
+    document.title = 'Rankings - Aurelia Chess';
     appEl.innerHTML = `<div class="container view-fade">
       <div class="section-header" style="border:none;margin-bottom:20px;">
         <div>
@@ -1943,33 +1949,33 @@ while True:
         <table class="data-table">
           <thead>
             <tr>
-              <th>#</th>
-              <th>Player</th>
-              <th>Type</th>
-              <th>Elo</th>
-              <th>W / D / L</th>
-              <th>Win Rate</th>
-              <th>Avg Think</th>
+              <th class="col-rank">#</th>
+              <th class="col-player">Player</th>
+              <th class="col-type">Type</th>
+              <th class="col-elo">Elo</th>
+              <th class="col-record">W / D / L</th>
+              <th class="col-winrate">Win Rate</th>
+              <th class="col-think">Avg Think</th>
             </tr>
           </thead>
           <tbody>
             ${leaderboard.map((p, idx) => `
               <tr>
-                <td><span class="rank-num">${idx + 1}</span></td>
-                <td>
-                  <div style="display:flex;align-items:center;gap:10px;">
-                    <div class="player-avatar" style="width:32px;height:32px;font-size:1rem;background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
-                    <div>
-                      <div style="font-weight:600;">${esc(p.name)}</div>
-                      <div style="font-size:0.74rem;color:var(--text-muted);">${esc(p.model)}</div>
+                <td class="col-rank"><span class="rank-num">${idx + 1}</span></td>
+                <td class="col-player">
+                  <div class="rank-player-cell">
+                    <div class="player-avatar rank-avatar" style="background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
+                    <div class="rank-player-meta">
+                      <div class="rank-player-name">${esc(p.name)}</div>
+                      <div class="col-model">${esc(p.model)}</div>
                     </div>
                   </div>
                 </td>
-                <td><span class="role-tag">${esc(p.type)}</span></td>
-                <td><strong style="font-family:var(--font-mono);font-size:0.96rem;color:var(--brass-bright);">${p.elo}</strong></td>
-                <td style="font-family:var(--font-mono);font-size:0.82rem;">${p.wins} / ${p.draws} / ${p.losses}</td>
-                <td><div class="winrate-bar"><div class="winrate-fill" style="width:${p.winRate}%"></div></div><span style="font-family:var(--font-mono);font-size:0.8rem;">${p.winRate}%</span></td>
-                <td style="font-family:var(--font-mono);font-size:0.8rem;color:var(--text-secondary);">${p.avgThinkMs ? `${(p.avgThinkMs / 1000).toFixed(2)}s` : '—'}</td>
+                <td class="col-type"><span class="role-tag">${esc(p.type)}</span></td>
+                <td class="col-elo"><strong class="rank-elo">${p.elo}</strong></td>
+                <td class="col-record">${p.wins} / ${p.draws} / ${p.losses}</td>
+                <td class="col-winrate"><div class="winrate-bar"><div class="winrate-fill" style="width:${p.winRate}%"></div></div><span style="font-family:var(--font-mono);font-size:0.8rem;">${p.winRate}%</span></td>
+                <td class="col-think" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--text-secondary);">${p.avgThinkMs ? `${(p.avgThinkMs / 1000).toFixed(2)}s` : '-'}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -1982,6 +1988,7 @@ while True:
 
   // ---------- HISTORY VIEW ----------
   async function renderHistory() {
+    document.title = 'Games & Replays - Aurelia Chess';
     appEl.innerHTML = `<div class="container view-fade">
       <div class="section-header" style="border:none;margin-bottom:20px;">
         <div>
@@ -2061,6 +2068,16 @@ while True:
     }
   }
 
+  function renderNotFound(pathname) {
+    document.title = 'Page Not Found - Aurelia Chess';
+    appEl.innerHTML = `<div class="container view-fade" style="text-align:center;padding-top:90px;">
+      <span class="hero-eyebrow">404 Not Found</span>
+      <h1 class="hero-title" style="font-size:clamp(2.2rem,5vw,3.2rem);margin-top:10px;">Page not found</h1>
+      <p style="color:var(--text-secondary);margin:14px auto 26px;max-width:460px;">No arena page exists at <code>${esc(pathname)}</code>.</p>
+      <a href="/" class="btn btn-primary" data-nav="/">Back to Arena</a>
+    </div>`;
+  }
+
   // ---------- Router ----------
   function renderRoute() {
     if (activeCleanup) { activeCleanup(); activeCleanup = null; }
@@ -2074,7 +2091,8 @@ while True:
     if (pathname === '/connect') return renderConnect();
     if (pathname === '/rankings') return renderRankings();
     if (pathname === '/history') return renderHistory();
-    return renderHome();
+    if (pathname === '/') return renderHome();
+    return renderNotFound(pathname);
   }
 
   // Global SPA link interception
