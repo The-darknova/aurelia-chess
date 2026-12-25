@@ -1142,6 +1142,8 @@
             this.setPremove({ from: this.selectedSq, to: sq, promotion: isPromo ? 'q' : undefined });
             global.AureliaSound?.playSelect();
           } else {
+            // Prevent default pointerdown focus shift onto the target square from stealing focus from askPromotion()
+            e.preventDefault();
             this.attemptMove(this.selectedSq, sq);
           }
           return;

@@ -1293,6 +1293,7 @@ async function runTests() {
       assert.ok(boardJs.includes('askPromotion('), 'board.js must define askPromotion');
       assert.ok(boardJs.includes("e.key === 'Tab'"), 'board.js askPromotion must trap Tab');
       assert.ok(boardJs.includes('_activePromoCancel'), 'board.js must track active promo dialog cleanup');
+      assert.ok(boardJs.includes('e.preventDefault();\n            this.attemptMove(this.selectedSq, sq);'), 'board.js click-to-move must prevent pointerdown focus shift from stealing promotion focus');
     });
 
     const elapsed = Math.round(performance.now() - t0);
