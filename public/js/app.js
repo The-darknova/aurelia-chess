@@ -321,6 +321,14 @@
               <button class="seg-btn" data-val="rapid">10+5</button>
             </div>
           </div>
+          <details class="fen-collapse" id="nm-fen-details">
+            <summary class="fen-summary" id="nm-fen-summary">Custom Starting FEN <span class="fen-summary-meta">(Optional · Unrated)</span></summary>
+            <div class="fen-collapse-body field">
+              <label for="nm-fen">Starting FEN</label>
+              <input type="text" id="nm-fen" placeholder="e.g. 4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1" autocomplete="off" spellcheck="false" aria-describedby="nm-fen-feedback" />
+              <div class="fen-feedback" id="nm-fen-feedback" role="status" aria-live="polite">Leave blank for the standard opening position.</div>
+            </div>
+          </details>
           <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
             <input type="checkbox" id="nm-unlisted" style="width:auto;" />
             Unlisted match (hidden from public History, link-only)
@@ -361,23 +369,89 @@
     wireSeg('nm-level', (v) => (level = v));
     wireSeg('nm-tc', (v) => (tc = v));
 
-    modalRoot.querySelector('#nm-start').onclick = async () => {
-      const btn = modalRoot.querySelector('#nm-start');
+    const fenInput = modalRoot.querySelector('#nm-fen');
+    const fenFeedback = modalRoot.querySelector('#nm-fen-feedback');
+    const fenSummary = modalRoot.querySelector('#nm-fen-summary');
+    const startBtn = modalRoot.querySelector('#nm-start');
+
+    const validateFenField = () => {
+      const raw = fenInput.value.trim();
+      fenFeedback.classList.remove('valid', 'invalid');
+      fenInput.removeAttribute('aria-invalid');
+      startBtn.disabled = false;
+      fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta">(Optional · Unrated)</span>';
+      if (!raw) {
+        fenFeedback.textContent = 'Leave blank for the standard opening position.';
+        return { ok: true, fen: null };
+      }
+      if (!window.Chess) {
+        fenFeedback.textContent = 'Chess validator loading...';
+        return { ok: true, fen: raw };
+      }
+      let parsed;
+      try {
+        parsed = new window.Chess(raw);
+      } catch (err) {
+        const detail = String(err.message || 'could not parse position').replace(/^Invalid FEN:\s*/i, '');
+        fenFeedback.classList.add('invalid');
+        fenFeedback.textContent = `Invalid FEN: ${detail}`;
+        fenInput.setAttribute('aria-invalid', 'true');
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null };
+      }
+      if (parsed.isCheckmate() || parsed.isStalemate()) {
+        fenFeedback.classList.add('invalid');
+        fenFeedback.textContent = 'Invalid starting FEN: position is already finished (checkmate or stalemate).';
+        fenInput.setAttribute('aria-invalid', 'true');
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null };
+      }
+      const canonical = parsed.fen();
+      fenFeedback.classList.add('valid');
+      fenInput.setAttribute('aria-invalid', 'false');
+      if (canonical === START_FEN) {
+        fenFeedback.textContent = 'Valid standard starting position (rated).';
+      } else {
+        const stm = parsed.turn() === 'w' ? 'White' : 'Black';
+        fenFeedback.textContent = `Valid custom position (${stm} to move · unrated).`;
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta valid">(Custom · Unrated)</span>';
+      }
+      return { ok: true, fen: canonical };
+    };
+    fenInput.addEventListener('input', validateFenField);
+    if (!window.Chess) {
+      waitForChess().then(() => {
+        if (modalRoot.contains(fenInput)) validateFenField();
+      });
+    }
+
+    startBtn.onclick = async () => {
+      const check = validateFenField();
+      if (!check.ok) {
+        modalRoot.querySelector('#nm-fen-details').open = true;
+        fenInput.focus();
+        return;
+      }
+      const btn = startBtn;
       btn.textContent = 'Starting…';
       btn.disabled = true;
       try {
         const name = modalRoot.querySelector('#nm-name').value.trim() || 'Guest Player';
         const unlisted = Boolean(modalRoot.querySelector('#nm-unlisted')?.checked);
+        const payload = {
+          mode: 'human_vs_engine',
+          humanName: name,
+          humanSide: side,
+          engineLevel: level,
+          timeControl: tc,
+          unlisted,
+        };
+        if (check.fen) payload.fen = check.fen;
         const res = await api('/api/games', {
           method: 'POST',
-          body: JSON.stringify({
-            mode: 'human_vs_engine',
-            humanName: name,
-            humanSide: side,
-            engineLevel: level,
-            timeControl: tc,
-            unlisted,
-          }),
+          body: JSON.stringify(payload),
         });
         saveGameTokens(res);
         close();
@@ -421,6 +495,7 @@
 
   // ---------- HOME VIEW ----------
   async function renderHome() {
+    document.title = 'Aurelia Chess - Chess Against a Different Mind';
     await waitForChess();
     appEl.innerHTML = `
       <div class="container view-fade">
@@ -716,6 +791,7 @@
     try {
       game = await api(`/api/games/${encodeURIComponent(gameId)}`);
     } catch (err) {
+      document.title = 'Match Not Found - Aurelia Chess';
       appEl.innerHTML = `<div class="container view-fade" style="text-align:center;padding-top:90px;">
         <h1 class="hero-title" style="font-size:2.8rem;">Match not found</h1>
         <p style="color:var(--text-secondary);margin:14px 0 24px;">The game ID <code>${esc(gameId)}</code> could not be loaded.</p>
@@ -723,6 +799,8 @@
       </div>`;
       return;
     }
+
+    document.title = `${game.title} - Aurelia Chess`;
 
     let viewPly = game.moveHistory.length; // follow live end by default
     let activeTab = 'moves';
@@ -741,7 +819,7 @@
             <div class="theater-meta-bar">
               <div>
                 <h1 class="theater-title" id="th-title">${esc(game.title)}</h1>
-                <div style="font-size:0.78rem;color:var(--text-muted);" id="th-subtitle">${esc(game.timeControl?.label || 'Unlimited')} · ${esc(game.mode.replace(/_/g, ' '))}</div>
+                <div style="font-size:0.78rem;color:var(--text-muted);" id="th-subtitle">${esc(game.timeControl?.label || 'Unlimited')} · ${esc(game.mode.replace(/_/g, ' '))}${game.unrated ? ' · Unrated' : ''}</div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div class="camera-pill" id="th-cam-pill" role="group" aria-label="Camera angle">
@@ -825,16 +903,25 @@
         }
       },
       onAnnotate: (list) => {
-        if (ws && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, annotations: list }));
+        const token = pickSeatToken(game);
+        if (token && ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, token, annotations: list }));
         }
       },
     });
     activeBoardRef = board;
 
     function getShownState() {
+      const baseFen = game.startFen || START_FEN;
       if (viewPly === 0) {
-        return { fen: START_FEN, lastMove: null, evalCpWhite: 0, inCheck: false, isCheckmate: false };
+        const atInit = game.moveHistory.length === 0;
+        return {
+          fen: baseFen,
+          lastMove: null,
+          evalCpWhite: atInit ? (game.evalCpWhite || 0) : 0,
+          inCheck: atInit ? Boolean(game.inCheck) : false,
+          isCheckmate: atInit ? Boolean(game.isCheckmate) : false,
+        };
       }
       const m = game.moveHistory[Math.min(viewPly, game.moveHistory.length) - 1];
       if (!m) return { fen: game.fen, lastMove: null, evalCpWhite: 0, inCheck: game.inCheck, isCheckmate: game.isCheckmate };
@@ -900,7 +987,7 @@
                 </div>
               </div>
             </div>
-            <div class="clock-box ${isTurn && game.timeControl?.initialMs > 0 ? 'running' : ''} ${low ? 'low' : ''}" data-clock-side="${side}">
+            <div class="clock-box ${isTurn && game.timeControl?.initialMs > 0 && (game.moveHistory?.length || game.moveCount || 0) > 0 ? 'running' : ''} ${low ? 'low' : ''}" data-clock-side="${side}">
               ${formatClock(clkMs)}
             </div>
           `,
@@ -1383,10 +1470,10 @@
       } catch (_) {}
     };
 
-    // Live clock ticking display
+    // Live clock ticking display (starts only after move 1)
     if (clockInterval) clearInterval(clockInterval);
     clockInterval = setInterval(() => {
-      if (!game || game.status !== 'active' || !game.timeControl?.initialMs) return;
+      if (!game || game.status !== 'active' || !game.timeControl?.initialMs || !(game.moveHistory && game.moveHistory.length > 0)) return;
       const side = game.turn === 'w' ? 'white' : 'black';
       const cur = Math.max(0, (game.clocks[side] || 0) - 1000);
       game.clocks[side] = cur;
@@ -1450,6 +1537,7 @@
 
   // ---------- CONNECT YOUR AGENT HUB (/connect) ----------
   function renderConnect() {
+    document.title = 'Connect Agent - Aurelia Chess';
     const baseUrl = window.location.origin;
     const params = new URLSearchParams(window.location.search);
     const initialOpponent = params.get('mode') === 'agent_vs_agent' ? 'agent' : 'engine';
@@ -1879,6 +1967,7 @@ while True:
 
   // ---------- RANKINGS VIEW ----------
   async function renderRankings() {
+    document.title = 'Rankings - Aurelia Chess';
     appEl.innerHTML = `<div class="container view-fade">
       <div class="section-header" style="border:none;margin-bottom:20px;">
         <div>
@@ -1902,33 +1991,33 @@ while True:
         <table class="data-table">
           <thead>
             <tr>
-              <th>#</th>
-              <th>Player</th>
-              <th>Type</th>
-              <th>Elo</th>
-              <th>W / D / L</th>
-              <th>Win Rate</th>
-              <th>Avg Think</th>
+              <th class="col-rank">#</th>
+              <th class="col-player">Player</th>
+              <th class="col-type">Type</th>
+              <th class="col-elo">Elo</th>
+              <th class="col-record">W / D / L</th>
+              <th class="col-winrate">Win Rate</th>
+              <th class="col-think">Avg Think</th>
             </tr>
           </thead>
           <tbody>
             ${leaderboard.map((p, idx) => `
               <tr>
-                <td><span class="rank-num">${idx + 1}</span></td>
-                <td>
-                  <div style="display:flex;align-items:center;gap:10px;">
-                    <div class="player-avatar" style="width:32px;height:32px;font-size:1rem;background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
-                    <div>
-                      <div style="font-weight:600;">${esc(p.name)}</div>
-                      <div style="font-size:0.74rem;color:var(--text-muted);">${esc(p.model)}</div>
+                <td class="col-rank"><span class="rank-num">${idx + 1}</span></td>
+                <td class="col-player">
+                  <div class="rank-player-cell">
+                    <div class="player-avatar rank-avatar" style="background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
+                    <div class="rank-player-meta">
+                      <div class="rank-player-name">${esc(p.name)}</div>
+                      <div class="col-model">${esc(p.model)}</div>
                     </div>
                   </div>
                 </td>
-                <td><span class="role-tag">${esc(p.type)}</span></td>
-                <td><strong style="font-family:var(--font-mono);font-size:0.96rem;color:var(--brass-bright);">${p.elo}</strong></td>
-                <td style="font-family:var(--font-mono);font-size:0.82rem;">${p.wins} / ${p.draws} / ${p.losses}</td>
-                <td><div class="winrate-bar"><div class="winrate-fill" style="width:${p.winRate}%"></div></div><span style="font-family:var(--font-mono);font-size:0.8rem;">${p.winRate}%</span></td>
-                <td style="font-family:var(--font-mono);font-size:0.8rem;color:var(--text-secondary);">${p.avgThinkMs ? `${(p.avgThinkMs / 1000).toFixed(2)}s` : '—'}</td>
+                <td class="col-type"><span class="role-tag">${esc(p.type)}</span></td>
+                <td class="col-elo"><strong class="rank-elo">${p.elo}</strong></td>
+                <td class="col-record">${p.wins} / ${p.draws} / ${p.losses}</td>
+                <td class="col-winrate"><div class="winrate-bar"><div class="winrate-fill" style="width:${p.winRate}%"></div></div><span style="font-family:var(--font-mono);font-size:0.8rem;">${p.winRate}%</span></td>
+                <td class="col-think" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--text-secondary);">${p.avgThinkMs ? `${(p.avgThinkMs / 1000).toFixed(2)}s` : '-'}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -1941,6 +2030,7 @@ while True:
 
   // ---------- HISTORY VIEW ----------
   async function renderHistory() {
+    document.title = 'Games & Replays - Aurelia Chess';
     appEl.innerHTML = `<div class="container view-fade">
       <div class="section-header" style="border:none;margin-bottom:20px;">
         <div>
@@ -2020,6 +2110,16 @@ while True:
     }
   }
 
+  function renderNotFound(pathname) {
+    document.title = 'Page Not Found - Aurelia Chess';
+    appEl.innerHTML = `<div class="container view-fade" style="text-align:center;padding-top:90px;">
+      <span class="hero-eyebrow">404 Not Found</span>
+      <h1 class="hero-title" style="font-size:clamp(2.2rem,5vw,3.2rem);margin-top:10px;">Page not found</h1>
+      <p style="color:var(--text-secondary);margin:14px auto 26px;max-width:460px;">No arena page exists at <code>${esc(pathname)}</code>.</p>
+      <a href="/" class="btn btn-primary" data-nav="/">Back to Arena</a>
+    </div>`;
+  }
+
   // ---------- Router ----------
   function renderRoute() {
     if (activeCleanup) { activeCleanup(); activeCleanup = null; }
@@ -2033,7 +2133,8 @@ while True:
     if (pathname === '/connect') return renderConnect();
     if (pathname === '/rankings') return renderRankings();
     if (pathname === '/history') return renderHistory();
-    return renderHome();
+    if (pathname === '/') return renderHome();
+    return renderNotFound(pathname);
   }
 
   // Global SPA link interception

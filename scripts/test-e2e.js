@@ -18,10 +18,13 @@ const path = require('path');
 const http = require('http');
 const zlib = require('zlib');
 const assert = require('assert');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
 const WebSocket = require('ws');
 
 const { chooseBestMove, evaluateFenFast } = require('../server/engine');
+const { buildGamePgn } = require('../server/store');
+const { getTrustedClientIp } = require('../server/security');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = Number(process.env.TEST_PORT || 3864);
@@ -122,19 +125,69 @@ async function runTests() {
   try {
     proc = await startServer(tmpDir);
 
-    // 2. Security headers, strict CSP, and baseline HTML accessibility hooks (#11)
-    await step('Security headers, strict CSP, hidden x-powered-by, and HTML a11y hooks', async () => {
+    // 2. Security headers, HSTS, scoped CORS, strict CSP, and baseline HTML a11y hooks (#11)
+    await step('Security headers, HSTS, scoped CORS, strict CSP, hidden x-powered-by, and HTML a11y hooks', async () => {
       const root = await req('GET', '/');
       assert.strictEqual(root.status, 200);
       assert.strictEqual(root.headers['x-powered-by'], undefined);
       assert.strictEqual(root.headers['x-content-type-options'], 'nosniff');
       assert.strictEqual(root.headers['x-frame-options'], 'DENY');
       assert.strictEqual(root.headers['referrer-policy'], 'no-referrer');
-      assert.ok(root.headers['content-security-policy'].includes("script-src 'self'"));
-      assert.ok(!root.headers['content-security-policy'].includes("script-src 'self' 'unsafe-inline'"));
+      assert.strictEqual(root.headers['strict-transport-security'], undefined);
+      assert.strictEqual(root.headers['access-control-allow-origin'], undefined);
       assert.ok(/<a[^>]+href="#app"[^>]+class="skip-link"[^>]*>Skip to main content<\/a>/.test(root.text), 'Missing skip-to-content link targeting #app');
       assert.ok(/<main[^>]+id="app"[^>]+tabindex="-1"/.test(root.text), '#app must accept programmatic focus for skip link');
       assert.ok(/id="toasts"[^>]+role="status"[^>]+aria-live="polite"/.test(root.text), '#toasts must have role="status" and aria-live="polite"');
+
+      const cspMap = new Map(
+        root.headers['content-security-policy']
+          .split(';')
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map((part) => {
+            const idx = part.indexOf(' ');
+            return idx === -1 ? [part, ''] : [part.slice(0, idx), part.slice(idx + 1)];
+          })
+      );
+      assert.strictEqual(cspMap.get('default-src'), "'self'");
+      assert.strictEqual(cspMap.get('script-src'), "'self' https://static.cloudflareinsights.com");
+      assert.ok(!cspMap.get('script-src').includes("'unsafe-inline'"));
+      assert.ok(!cspMap.get('script-src').includes("'unsafe-eval'"));
+      assert.strictEqual(cspMap.get('connect-src'), "'self' ws: wss: https://cloudflareinsights.com");
+      assert.strictEqual(cspMap.get('img-src'), "'self' data:");
+      assert.strictEqual(cspMap.get('frame-ancestors'), "'none'");
+      assert.strictEqual(cspMap.get('base-uri'), "'self'");
+      assert.strictEqual(cspMap.get('form-action'), "'self'");
+
+      // HSTS emitted when behind HTTPS (X-Forwarded-Proto: https)
+      const httpsRoot = await req('GET', '/', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(httpsRoot.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+      const httpsApi = await req('GET', '/api/health', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(httpsApi.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+
+      // CORS disabled on HTML pages, enabled on /api and /agents.md (including OPTIONS preflight)
+      for (const htmlRoute of ['/connect', '/rankings', '/history', '/game/opera1858']) {
+        const htmlRes = await req('GET', htmlRoute);
+        assert.strictEqual(htmlRes.status, 200);
+        assert.strictEqual(htmlRes.headers['access-control-allow-origin'], undefined, `Unexpected CORS on ${htmlRoute}`);
+      }
+      for (const apiRoute of ['/api/health', '/api/games', '/api/openapi.json', '/agents.md']) {
+        const apiRes = await req('GET', apiRoute);
+        assert.strictEqual(apiRes.status, 200);
+        assert.strictEqual(apiRes.headers['access-control-allow-origin'], '*', `Missing CORS on ${apiRoute}`);
+      }
+      const apiPrefixMiss = await req('GET', '/api-not-api');
+      assert.strictEqual(apiPrefixMiss.headers['access-control-allow-origin'], undefined);
+      const optApi = await req('OPTIONS', '/api/games', null, {
+        Origin: 'https://example.org',
+        'Access-Control-Request-Method': 'POST',
+      });
+      assert.strictEqual(optApi.headers['access-control-allow-origin'], '*');
+      const optAgents = await req('OPTIONS', '/agents.md', null, {
+        Origin: 'https://example.org',
+        'Access-Control-Request-Method': 'GET',
+      });
+      assert.strictEqual(optAgents.headers['access-control-allow-origin'], '*');
     });
 
     // 3. Content-hashed static assets + Cloudflare CDN headers
@@ -239,44 +292,232 @@ async function runTests() {
       persistId = p.data.id;
     });
 
-    // 6. WebSocket move auth + annotation sanitization
-    await step('WebSocket move token enforcement and annotation sanitization', async () => {
-      const gWs = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'WsW', blackName: 'WsB' })).data;
-      await new Promise((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gWs.id}`);
-        const seen = [];
-        ws.on('open', () => {
-          ws.send(JSON.stringify({ type: 'move', gameId: gWs.id, move: 'e4' }));
-          ws.send(JSON.stringify({
-            type: 'annotate',
-            gameId: gWs.id,
-            annotations: [
-              { type: 'arrow', from: 'e2', to: 'e4', color: 'amber' },
-              { type: 'arrow', from: 'bad', to: 'z9', color: 'evil' },
-            ],
-          }));
-        });
-        ws.on('message', (raw) => {
-          const msg = JSON.parse(raw.toString());
-          seen.push(msg);
-          if (msg.event === 'board:annotate') {
-            try {
-              assert.ok(seen.some((m) => m.event === 'error' && m.status === 401));
-              assert.deepStrictEqual(msg.payload.annotations, [{ type: 'arrow', from: 'e2', to: 'e4', color: 'amber' }]);
-              ws.close();
-              resolve();
-            } catch (e) {
-              ws.close();
-              reject(e);
+    // 6. WebSocket authorization, unlisted isolation, annotation auth & message rate limit
+    await step('WebSocket unlisted isolation, move/annotate auth, sanitization, and message rate limit', async () => {
+      const gListed = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'WsW', blackName: 'WsB' })).data;
+      const gUnlisted = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'SecretW',
+        blackName: 'SecretB',
+        unlisted: true,
+      })).data;
+
+      const lobby = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const victim = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gUnlisted.id}`);
+      const lobbyEvents = [];
+      const victimEvents = [];
+      lobby.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      victim.on('message', (raw) => victimEvents.push(JSON.parse(raw.toString())));
+
+      await Promise.all([
+        new Promise((resolve, reject) => { lobby.once('open', resolve); lobby.once('error', reject); }),
+        new Promise((resolve, reject) => { victim.once('open', resolve); victim.once('error', reject); }),
+      ]);
+
+      try {
+        // Moves on unlisted and listed games
+        assert.strictEqual((await req('POST', `/api/games/${gUnlisted.id}/move`, { move: 'e4', thought: 'Secret private thought' }, { 'x-seat-token': gUnlisted.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${gListed.id}/move`, { move: 'd4', thought: 'Listed thought' }, { 'x-seat-token': gListed.whiteToken })).status, 200);
+
+        // Unauthorized move + unauthorized/invalid/missing-game annotate attempts from unsubscribed socket
+        lobby.send(JSON.stringify({ type: 'move', gameId: gUnlisted.id, move: 'e5' }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: gUnlisted.id, annotations: [{ type: 'arrow', from: 'e2', to: 'e4', color: 'red' }] }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: gUnlisted.id, token: 'aur_invalid', annotations: [{ type: 'arrow', from: 'e2', to: 'e4', color: 'red' }] }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: 'missing_game_id', token: gUnlisted.whiteToken, annotations: [] }));
+        await new Promise((r) => setTimeout(r, 150));
+
+        // Unsubscribed lobby socket must receive zero events for unlisted game and zero per-game events for listed game
+        assert.strictEqual(lobbyEvents.filter((m) => m.gameId === gUnlisted.id).length, 0, 'Unsubscribed WS client leaked unlisted game event');
+        assert.strictEqual(lobbyEvents.filter((m) => m.event === 'game:move' || m.event === 'game:update' || m.event === 'game:thinking' || m.event === 'board:annotate').length, 0, 'Unsubscribed WS client received per-game event');
+        assert.ok(lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === gListed.id), 'Unsubscribed WS client should receive listed lobby:update');
+
+        // Victim subscribed to unlisted game received its move, but zero spoofed annotations
+        assert.ok(victimEvents.some((m) => m.event === 'game:move' && m.gameId === gUnlisted.id));
+        assert.strictEqual(victimEvents.filter((m) => m.event === 'board:annotate').length, 0, 'Unauthenticated annotate must not broadcast');
+
+        // Error codes returned for unauthorized move and annotate requests
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 401 && /seat token/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 401 && /annotate/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 403 && /annotate|invalid/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 404));
+
+        // Authenticated annotate with valid token succeeds and sanitizes entries
+        const waitAnn = new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Timed out waiting for authorized board:annotate')), 2000);
+          victim.on('message', (raw) => {
+            const msg = JSON.parse(raw.toString());
+            if (msg.event === 'board:annotate') {
+              clearTimeout(t);
+              resolve(msg);
             }
-          }
+          });
         });
-        ws.on('error', reject);
-      });
-      assert.strictEqual((await req('DELETE', `/api/games/${gWs.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+        lobby.send(JSON.stringify({
+          type: 'annotate',
+          gameId: gUnlisted.id,
+          token: gUnlisted.whiteToken,
+          annotations: [
+            { type: 'arrow', from: 'e2', to: 'e4', color: 'amber' },
+            { type: 'arrow', from: 'bad', to: 'z9', color: 'evil' },
+          ],
+        }));
+        const annMsg = await waitAnn;
+        assert.deepStrictEqual(annMsg.payload.annotations, [{ type: 'arrow', from: 'e2', to: 'e4', color: 'amber' }]);
+        assert.strictEqual(lobbyEvents.filter((m) => m.event === 'board:annotate').length, 0);
+
+        // Per-socket WS message rate limiting (default burst=20)
+        for (let i = 0; i < 30; i++) {
+          lobby.send(JSON.stringify({ type: 'noop' }));
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 429), 'Expected WS 429 message rate limit error');
+      } finally {
+        lobby.close();
+        victim.close();
+      }
+
+      assert.strictEqual((await req('DELETE', `/api/games/${gListed.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${gUnlisted.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
-    // 7. Rate limiting
+    // 7. OpenAPI spec + MCP stdio ping/tools/list/create (#10, #14)
+    await step('OpenAPI & MCP advertise bullet timeControl + fen, and MCP handles ping', async () => {
+      const expectedTcs = ['unlimited', 'bullet', 'blitz', 'rapid', 'classical'];
+      const spec = await req('GET', '/api/openapi.json');
+      assert.strictEqual(spec.status, 200);
+      const apiProps = spec.data.paths['/api/games'].post.requestBody.content['application/json'].schema.properties;
+      assert.deepStrictEqual(apiProps.timeControl.enum, expectedTcs);
+      assert.strictEqual(apiProps.fen.type, 'string');
+      assert.ok(spec.data.paths['/api/games'].post.responses['400']);
+
+      const mcpInput = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'chess_create_game', arguments: { mode: 'agent_vs_agent', timeControl: 'bullet', whiteName: 'McpBulletW', blackName: 'McpBulletB' } },
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'chess_create_game', arguments: { mode: 'agent_vs_agent', fen: '4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1', whiteName: 'McpFenW', blackName: 'McpFenB' } },
+        }),
+      ].join('\n') + '\n';
+
+      const mcpRaw = execFileSync(process.execPath, [path.join(ROOT, 'mcp-server.js')], {
+        input: mcpInput,
+        env: { ...process.env, AURELIA_API_URL: `http://127.0.0.1:${PORT}` },
+        encoding: 'utf8',
+      });
+      const mcpLines = mcpRaw.trim().split('\n').map((l) => JSON.parse(l));
+      const pingResp = mcpLines.find((m) => m.id === 1);
+      const listResp = mcpLines.find((m) => m.id === 2);
+      const bulletResp = mcpLines.find((m) => m.id === 3);
+      const fenResp = mcpLines.find((m) => m.id === 4);
+
+      assert.deepStrictEqual(pingResp, { jsonrpc: '2.0', id: 1, result: {} });
+      const createTool = listResp.result.tools.find((t) => t.name === 'chess_create_game');
+      assert.deepStrictEqual(createTool.inputSchema.properties.timeControl.enum, expectedTcs);
+      assert.strictEqual(createTool.inputSchema.properties.fen.type, 'string');
+
+      assert.ok(!bulletResp.result.isError);
+      const bulletGame = JSON.parse(bulletResp.result.content[0].text);
+      assert.strictEqual(bulletGame.game.timeControl.label, 'Bullet 1+1');
+      assert.strictEqual(bulletGame.game.timeControl.initialMs, 60000);
+      assert.strictEqual(bulletGame.unrated, false);
+
+      assert.ok(!fenResp.result.isError);
+      const fenGame = JSON.parse(fenResp.result.content[0].text);
+      assert.strictEqual(fenGame.unrated, true);
+      assert.strictEqual(fenGame.game.fen, '4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1');
+
+      assert.strictEqual((await req('DELETE', `/api/games/${bulletGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${fenGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+    });
+
+    // 8. Custom starting FEN validation, state, takeback, and unrated Elo persistence (#14)
+    let customFenId = null;
+    let customFenTokens = null;
+    let lbBeforeRestart = null;
+    const customFenPos = '4k3/8/8/8/8/8/3R4/4K3 w - - 0 1';
+    await step('Custom starting FEN validation, starting state, takeback, and 10+ ply unrated setup', async () => {
+      const badStr = await req('POST', '/api/games', { fen: 'not-a-fen' });
+      assert.strictEqual(badStr.status, 400);
+      assert.ok(badStr.data?.error && /FEN/i.test(badStr.data.error));
+
+      const badType = await req('POST', '/api/games', { fen: 12345 });
+      assert.strictEqual(badType.status, 400);
+
+      const noKing = await req('POST', '/api/games', { fen: '8/8/8/8/8/8/8/8 w - - 0 1' });
+      assert.strictEqual(noKing.status, 400);
+
+      const alreadyMate = await req('POST', '/api/games', { fen: '4k3/4Q3/4K3/8/8/8/8/8 b - - 0 1' });
+      assert.strictEqual(alreadyMate.status, 400);
+
+      const stdFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+      const stdGame = await req('POST', '/api/games', { mode: 'agent_vs_agent', fen: stdFen, whiteName: 'StdW', blackName: 'StdB' });
+      assert.strictEqual(stdGame.status, 201);
+      assert.strictEqual(stdGame.data.unrated, false);
+      assert.strictEqual(stdGame.data.game.unrated, false);
+      assert.strictEqual((await req('DELETE', `/api/games/${stdGame.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      lbBeforeRestart = (await req('GET', '/api/leaderboard')).data.leaderboard;
+
+      const blackToMoveFen = '4k3/8/8/8/8/8/3Q4/4K3 b - - 0 1';
+      const bFirst = await req('POST', '/api/games', { mode: 'agent_vs_agent', fen: blackToMoveFen, whiteName: 'BFirstW', blackName: 'BFirstB' });
+      assert.strictEqual(bFirst.status, 201);
+      assert.strictEqual(bFirst.data.unrated, true);
+      const bState = await req('GET', `/api/games/${bFirst.data.id}/state`);
+      assert.strictEqual(bState.data.fen, blackToMoveFen);
+      assert.strictEqual(bState.data.startFen, blackToMoveFen);
+      assert.strictEqual(bState.data.turn, 'black');
+      assert.strictEqual(bState.data.unrated, true);
+      assert.strictEqual((await req('DELETE', `/api/games/${bFirst.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      const cf = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        fen: customFenPos,
+        whiteName: 'FenUnratedW',
+        blackName: 'FenUnratedB',
+      });
+      assert.strictEqual(cf.status, 201);
+      assert.strictEqual(cf.data.unrated, true);
+      assert.strictEqual(cf.data.game.fen, customFenPos);
+      assert.strictEqual(cf.data.game.startFen, customFenPos);
+      customFenId = cf.data.id;
+      customFenTokens = { w: cf.data.whiteToken, b: cf.data.blackToken };
+
+      const st = await req('GET', `/api/games/${customFenId}/state`);
+      assert.strictEqual(st.status, 200);
+      assert.strictEqual(st.data.fen, customFenPos);
+      assert.strictEqual(st.data.startFen, customFenPos);
+      assert.strictEqual(st.data.unrated, true);
+
+      // Verify takeback replays cleanly from custom startFen
+      assert.strictEqual((await req('POST', `/api/games/${customFenId}/move`, { move: 'Rd3' }, { 'x-seat-token': customFenTokens.w })).status, 200);
+      const tb = await req('POST', `/api/games/${customFenId}/takeback`, {}, { 'x-seat-token': customFenTokens.w });
+      assert.strictEqual(tb.status, 200);
+      assert.strictEqual(tb.data.game.fen, customFenPos);
+      assert.strictEqual(tb.data.game.moveCount, 0);
+
+      // Play 10 plies so Elo anti-farming 10-ply gate is passed and only unrated guard prevents Elo change
+      const seq = [
+        ['w', 'Rd3'], ['b', 'Ke7'],
+        ['w', 'Kd2'], ['b', 'Ke6'],
+        ['w', 'Rd4'], ['b', 'Ke5'],
+        ['w', 'Kd3'], ['b', 'Ke6'],
+        ['w', 'Re4+'], ['b', 'Kd5'],
+      ];
+      for (const [side, mv] of seq) {
+        const mr = await req('POST', `/api/games/${customFenId}/move`, { move: mv }, { 'x-seat-token': customFenTokens[side] });
+        assert.strictEqual(mr.status, 200, `Move ${mv} failed: ${mr.text}`);
+      }
+    });
+
+    // 9. Rate limiting
     await step('Rate limiting returns 429 with Retry-After', async () => {
       let saw429 = false;
       for (let i = 0; i < 8; i++) {
@@ -290,8 +531,8 @@ async function runTests() {
       assert.ok(saw429, 'Expected 429 after exceeding demo duel rate limit');
     });
 
-    // 8. SQLite restart persistence
-    await step('SQLite WAL persistence across server restart', async () => {
+    // 10. SQLite restart persistence & custom-FEN unrated Elo guard
+    await step('SQLite WAL persistence and custom-FEN unrated Elo across server restart', async () => {
       await stopServer(proc.child);
       proc = await startServer(tmpDir);
       const after = await req('GET', `/api/games/${persistId}`);
@@ -299,6 +540,541 @@ async function runTests() {
       assert.strictEqual(after.data.moveCount, 1);
       assert.strictEqual(after.data.lastMove.san, 'd4');
       assert.strictEqual(after.data.lastMove.thought, 'SQLite WAL test');
+
+      const cfAfter = await req('GET', `/api/games/${customFenId}/state`);
+      assert.strictEqual(cfAfter.status, 200);
+      assert.strictEqual(cfAfter.data.unrated, true);
+      assert.strictEqual(cfAfter.data.startFen, customFenPos);
+      assert.strictEqual(cfAfter.data.ply, 10);
+
+      const resignCf = await req('POST', `/api/games/${customFenId}/resign`, {}, { 'x-seat-token': customFenTokens.b });
+      assert.strictEqual(resignCf.status, 200);
+      assert.strictEqual(resignCf.data.game.winner, 'white');
+      assert.ok(resignCf.data.game.pgn.includes('[SetUp "1"]'), 'Custom-FEN PGN must include [SetUp "1"]');
+      assert.ok(resignCf.data.game.pgn.includes(`[FEN "${customFenPos}"]`), 'Custom-FEN PGN must include starting [FEN]');
+
+      const lbAfter = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      assert.ok(!lbAfter.some((p) => p.name === 'FenUnratedW' || p.name === 'FenUnratedB'), 'Custom-FEN game must not create leaderboard entries after restart');
+      assert.deepStrictEqual(lbAfter, lbBeforeRestart);
+    });
+
+    // 11. Issue #4: Threefold repetition draw + full PGN headers/movelist
+    await step('Threefold repetition draw and full PGN generation (#4)', async () => {
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'RepWhite',
+        blackName: 'RepBlack',
+        title: 'Repetition Check',
+      })).data;
+      const seq = ['Nf3', 'Nf6', 'Ng1', 'Ng8', 'Nf3', 'Nf6', 'Ng1', 'Ng8'];
+      let lastRes = null;
+      for (let i = 0; i < seq.length; i++) {
+        lastRes = await req('POST', `/api/games/${g.id}/move`, { move: seq[i] }, {
+          'x-seat-token': i % 2 === 0 ? g.whiteToken : g.blackToken,
+        });
+        assert.strictEqual(lastRes.status, 200);
+      }
+      const fin = (await req('GET', `/api/games/${g.id}`)).data;
+      assert.strictEqual(fin.status, 'finished');
+      assert.strictEqual(fin.endReason, 'repetition');
+      assert.strictEqual(fin.result, '1/2-1/2');
+      assert.strictEqual(fin.isDraw, true);
+      assert.strictEqual(fin.moveCount, 8);
+      assert.ok(fin.pgn.includes('[Event "Repetition Check"]'));
+      assert.ok(fin.pgn.includes('[Site "Aurelia Chess"]'));
+      assert.ok(fin.pgn.includes('[Date "'));
+      assert.ok(fin.pgn.includes('[White "RepWhite"]'));
+      assert.ok(fin.pgn.includes('[Black "RepBlack"]'));
+      assert.ok(fin.pgn.includes('[Result "1/2-1/2"]'));
+      assert.ok(!fin.pgn.includes('[SetUp "1"]'));
+      assert.ok(!fin.pgn.includes('[FEN "'));
+      assert.ok(fin.pgn.includes('1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 1/2-1/2'));
+
+      // Custom FEN PGN includes SetUp and FEN headers and handles Black-to-move numbering
+      const customPgn = buildGamePgn({
+        title: 'Custom End',
+        initialFen: '8/8/6q1/8/8/7K/5k2/8 b - - 3 84',
+        createdAt: '2026-12-25T00:00:00.000Z',
+        players: { white: { name: 'W' }, black: { name: 'B' } },
+        result: '0-1',
+        moveHistory: [{ san: 'Qh5#', color: 'b' }],
+      });
+      assert.ok(customPgn.includes('[SetUp "1"]'));
+      assert.ok(customPgn.includes('[FEN "8/8/6q1/8/8/7K/5k2/8 b - - 3 84"]'));
+      assert.ok(customPgn.includes('84... Qh5# 0-1'));
+    });
+
+    // 12. Issue #5: Engine leaderboard slug alignment, self-play skip, and idempotent migration
+    await step('Engine leaderboard slug alignment, self-play skip & legacy migration (#5)', async () => {
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_engine',
+        agentSide: 'white',
+        agentName: 'SlugTester',
+        engineLevel: 'club',
+      })).data;
+      const whitePlan = ['e4', 'Nf3', 'Nc3', 'Bc4', 'd3', 'O-O'];
+      for (const desired of whitePlan) {
+        let st = null;
+        for (let t = 0; t < 50; t++) {
+          st = (await req('GET', `/api/games/${g.id}/state`)).data;
+          if (st.turn === 'white' || st.status === 'finished') break;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (st.status === 'finished') break;
+        const mv = st.legalMoves.includes(desired) ? desired : st.legalMoves[0];
+        const r = await req('POST', `/api/games/${g.id}/move`, { move: mv }, { 'x-seat-token': g.agentToken });
+        assert.strictEqual(r.status, 200);
+      }
+      for (let t = 0; t < 50; t++) {
+        const st = (await req('GET', `/api/games/${g.id}/state`)).data;
+        if (st.ply >= 10 || st.status === 'finished') break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const stBeforeResign = (await req('GET', `/api/games/${g.id}/state`)).data;
+      assert.ok(stBeforeResign.ply >= 10, `Expected >=10 plies, got ${stBeforeResign.ply}`);
+      if (stBeforeResign.status !== 'finished') {
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.agentToken })).status, 200);
+      }
+
+      const lb = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      const clubRows = lb.filter((p) => p.name === 'Aurelia Club');
+      assert.strictEqual(clubRows.length, 1, `Expected 1 Aurelia Club row, found: ${JSON.stringify(clubRows)}`);
+      assert.strictEqual(clubRows[0].id, 'engine-club');
+      assert.strictEqual(clubRows[0].games, 19);
+
+      // Self-play with identical name skips Elo/stats updates
+      const self = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'MirrorBot',
+        blackName: 'MirrorBot',
+      })).data;
+      const selfMoves = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'd3', 'Nf6', 'c3', 'd6'];
+      for (let i = 0; i < selfMoves.length; i++) {
+        assert.strictEqual((await req('POST', `/api/games/${self.id}/move`, { move: selfMoves[i] }, {
+          'x-seat-token': i % 2 === 0 ? self.whiteToken : self.blackToken,
+        })).status, 200);
+      }
+      assert.strictEqual((await req('POST', `/api/games/${self.id}/resign`, {}, { 'x-seat-token': self.blackToken })).status, 200);
+      const lbAfterSelf = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      assert.ok(!lbAfterSelf.some((p) => p.name === 'MirrorBot'), 'Self-play must skip leaderboard/Elo mutation');
+
+      // One-time idempotent startup migration merges legacy engine-aurelia-* into engine-*
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-mig-'));
+      try {
+        const runMigCheck = (script) => new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ['-e', script], {
+            env: { ...process.env, AURELIA_DATA_DIR: migDir },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          child.stdout.on('data', (d) => { out += d; });
+          child.stderr.on('data', (d) => { err += d; });
+          child.once('exit', (code) => {
+            if (code === 0) resolve(out.trim());
+            else reject(new Error(`Migration subprocess exited ${code}: ${err}`));
+          });
+        });
+
+        await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          s.db.prepare("INSERT INTO leaderboard (id,name,type,model,elo,wins,draws,losses,total_think_ms,moves,color) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .run('engine-aurelia-club','Aurelia Club','engine','AlphaBeta d2',1294,0,0,1,1400,20,'#8fa998');
+          s.db.prepare("INSERT INTO leaderboard (id,name,type,model,elo,wins,draws,losses,total_think_ms,moves,color) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .run('engine-aurelia-custom','Aurelia Custom','engine','AlphaBeta',1312,1,0,0,500,15,'#8fa998');
+          s.close();
+        `);
+        const out1 = await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const lb = s.getLeaderboard();
+          s.close();
+          console.log(JSON.stringify(lb));
+        `);
+        assert.ok(out1.includes('Merged 2 legacy engine-aurelia-*'), `Expected migration log, got: ${out1}`);
+        const lb1 = JSON.parse(out1.split('\n').pop());
+        assert.ok(!lb1.some((p) => p.id.startsWith('engine-aurelia-')));
+        const mergedClub = lb1.find((p) => p.id === 'engine-club');
+        assert.strictEqual(mergedClub.elo, 1314);
+        assert.strictEqual(mergedClub.losses, 10);
+        assert.strictEqual(mergedClub.games, 19);
+        assert.strictEqual(mergedClub.moves, 410);
+        assert.strictEqual(mergedClub.totalThinkMs, 6600);
+        assert.ok(lb1.some((p) => p.id === 'engine-custom' && p.elo === 1312));
+
+        // Re-running startup migration is strictly idempotent
+        const out2 = await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const lb = s.getLeaderboard();
+          s.close();
+          console.log(JSON.stringify(lb));
+        `);
+        assert.ok(!out2.includes('Merged '), 'Second startup must not merge anything');
+        const mergedClub2 = JSON.parse(out2.split('\n').pop()).find((p) => p.id === 'engine-club');
+        assert.deepStrictEqual(mergedClub2, mergedClub);
+      } finally {
+        fs.rmSync(migDir, { recursive: true, force: true });
+      }
+    });
+
+    // 13. Issue #6: Takeback guards, idempotent Elo recording, engine rescheduling & PGN sync
+    await step('Takeback rejected on finished/showcase, idempotent Elo, and engine reschedule (#6)', async () => {
+      assert.strictEqual((await req('POST', '/api/games/opera1858/takeback', {})).status, 400);
+
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'TbGuardW',
+        blackName: 'TbGuardB',
+      })).data;
+      const moves = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'd3', 'Nf6', 'c3', 'd6'];
+      for (let i = 0; i < moves.length; i++) {
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/move`, { move: moves[i] }, {
+          'x-seat-token': i % 2 === 0 ? g.whiteToken : g.blackToken,
+        })).status, 200);
+      }
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.blackToken })).status, 200);
+      const lbBefore = (await req('GET', '/api/leaderboard')).data.leaderboard.find((p) => p.name === 'TbGuardW');
+      assert.strictEqual(lbBefore.wins, 1);
+      assert.strictEqual(lbBefore.elo, 1512);
+
+      // Finished game takeback rejected with 400
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/takeback`, {}, { 'x-seat-token': g.whiteToken })).status, 400);
+
+      // Direct Store.recordResult() call is strictly idempotent even with a stale eloRecorded=false copy
+      const checkEloIdem = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', `
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const game = s.getGame(${JSON.stringify(g.id)});
+          const res1 = s.recordResult(game);
+          const stale = { ...game, eloRecorded: false };
+          const res2 = s.recordResult(stale);
+          const row = s.getLeaderboard().find((p) => p.name === 'TbGuardW');
+          const persisted = s.db.prepare('SELECT elo_recorded FROM games WHERE id = ?').get(${JSON.stringify(g.id)});
+          s.close();
+          console.log(JSON.stringify({ res1, res2, wins: row.wins, elo: row.elo, eloRecorded: persisted.elo_recorded }));
+        `], { env: { ...process.env, AURELIA_DATA_DIR: tmpDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = ''; let err = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.stderr.on('data', (d) => { err += d; });
+        child.once('exit', (code) => code === 0 ? resolve(JSON.parse(out.trim())) : reject(new Error(err)));
+      });
+      assert.deepStrictEqual(checkEloIdem, { res1: false, res2: false, wins: 1, elo: 1512, eloRecorded: 1 });
+
+      // Takeback leaving engine to move triggers maybeScheduleEngineMove and updates PGN
+      const eng = (await req('POST', '/api/games', {
+        mode: 'agent_vs_engine',
+        agentSide: 'black',
+        agentName: 'TbEngBlack',
+        engineLevel: 'casual',
+      })).data;
+      let st1 = null;
+      for (let t = 0; t < 40; t++) {
+        st1 = (await req('GET', `/api/games/${eng.id}/state`)).data;
+        if (st1.ply === 1) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.strictEqual(st1.ply, 1);
+      const tbEng = await req('POST', `/api/games/${eng.id}/takeback`, {}, { 'x-seat-token': eng.agentToken });
+      assert.strictEqual(tbEng.status, 200);
+      assert.strictEqual(tbEng.data.game.moveCount, 0);
+      assert.ok(tbEng.data.game.pgn.endsWith('\n\n*'), `Expected empty PGN after takeback, got: ${tbEng.data.game.pgn}`);
+
+      let st2 = null;
+      for (let t = 0; t < 40; t++) {
+        st2 = (await req('GET', `/api/games/${eng.id}/state`)).data;
+        if (st2.ply >= 1) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.strictEqual(st2.ply, 1, 'Engine must reschedule and replay after takeback');
+    });
+
+    // 14. Issue #7: Move-0 clock stability, pre-mutation timeout flagging, and active sweeper
+    await step('Move-0 clock stability, post-flag move not committed, and timeout sweeper (#7)', async () => {
+      // Move-0 clock must not tick
+      const clk0 = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'ClkW0',
+        blackName: 'ClkB0',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual(clk0.game.clocks.white, 60000);
+      assert.strictEqual(clk0.game.clocks.black, 60000);
+      await new Promise((r) => setTimeout(r, 600));
+      const clk0After = (await req('GET', `/api/games/${clk0.id}`)).data;
+      assert.strictEqual(clk0After.moveCount, 0);
+      assert.strictEqual(clk0After.clocks.white, 60000);
+      assert.strictEqual(clk0After.clocks.black, 60000);
+
+      // Post-flag move check: create timed game, play 2 plies, expire White clock in DB, restart, submit move
+      const gPost = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'FlagW',
+        blackName: 'FlagB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gPost.id}/move`, { move: 'e4' }, { 'x-seat-token': gPost.whiteToken })).status, 200);
+      const afterE5 = (await req('POST', `/api/games/${gPost.id}/move`, { move: 'e5' }, { 'x-seat-token': gPost.blackToken })).data.game;
+      assert.strictEqual(afterE5.moveCount, 2);
+
+      // Also prepare games for the active timeout sweeper and expired-clock takeback guard
+      const gSweep = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'SweepW',
+        blackName: 'SweepB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd4' }, { 'x-seat-token': gSweep.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd5' }, { 'x-seat-token': gSweep.blackToken })).status, 200);
+
+      const gTbExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'TbExpW',
+        blackName: 'TbExpB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c4' }, { 'x-seat-token': gTbExp.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c5' }, { 'x-seat-token': gTbExp.blackToken })).status, 200);
+
+      await stopServer(proc.child);
+      const db = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredClocks = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
+      db.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredClocks, gPost.id);
+      db.close();
+
+      proc = await startServer(tmpDir);
+      const postFlag = await req('POST', `/api/games/${gPost.id}/move`, { move: 'Nf3' }, { 'x-seat-token': gPost.whiteToken });
+      assert.strictEqual(postFlag.status, 200);
+      assert.strictEqual(postFlag.data.timedOut, true);
+      assert.strictEqual(postFlag.data.game.status, 'finished');
+      assert.strictEqual(postFlag.data.game.endReason, 'timeout');
+      assert.strictEqual(postFlag.data.game.winner, 'black');
+      assert.strictEqual(postFlag.data.game.result, '0-1');
+      assert.strictEqual(postFlag.data.game.moveCount, 2, 'Post-flag move must not be committed');
+      assert.strictEqual(postFlag.data.game.fen, afterE5.fen);
+      assert.ok(!postFlag.data.game.pgn.includes('Nf3'));
+      assert.ok(postFlag.data.game.pgn.includes('0-1'));
+
+      // Expired-clock takeback must return 400 and flag the game instead of erasing timeout
+      await stopServer(proc.child);
+      const dbTb = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredTb = JSON.stringify({ white: 100, black: 60000, lastTickAt: Date.now() - 2000 });
+      dbTb.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredTb, gTbExp.id);
+      dbTb.close();
+
+      proc = await startServer(tmpDir);
+      const tbExp = await req('POST', `/api/games/${gTbExp.id}/takeback`, {}, { 'x-seat-token': gTbExp.whiteToken });
+      assert.strictEqual(tbExp.status, 400);
+      assert.strictEqual(tbExp.data.endReason, 'timeout');
+      assert.strictEqual(tbExp.data.game.status, 'finished');
+      assert.strictEqual(tbExp.data.game.winner, 'black');
+      assert.strictEqual(tbExp.data.game.result, '0-1');
+      assert.strictEqual(tbExp.data.game.moveCount, 2, 'Expired-clock takeback must not rewind moves');
+      assert.strictEqual(tbExp.data.game.clocks.white, 0);
+
+      // Active timeout sweeper flags expired game even with zero incoming moves
+      await stopServer(proc.child);
+      const db2 = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredSweep = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
+      db2.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredSweep, gSweep.id);
+      db2.close();
+
+      proc = await startServer(tmpDir);
+      const wsSwept = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gSweep.id}`);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error('Timed out waiting for game:update timeout broadcast'));
+        }, 3500);
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.event === 'game:update' && msg.payload?.game?.status === 'finished') {
+            clearTimeout(timer);
+            ws.close();
+            resolve(msg.payload.game);
+          }
+        });
+        ws.on('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+      const swept = (await req('GET', `/api/games/${gSweep.id}`)).data;
+      assert.strictEqual(wsSwept.endReason, 'timeout');
+      assert.strictEqual(swept.status, 'finished', 'Timeout sweeper must flag expired active game');
+      assert.strictEqual(swept.endReason, 'timeout');
+      assert.strictEqual(swept.winner, 'black');
+      assert.strictEqual(swept.result, '0-1');
+      assert.strictEqual(swept.moveCount, 2);
+      assert.strictEqual(swept.clocks.white, 0);
+    });
+
+    // 15. Trusted client IP extraction & spoofed X-Forwarded-For resistance under TRUST_PROXY=1
+    await step('getTrustedClientIp and spoofed X-Forwarded-For WS/HTTP limits under TRUST_PROXY=1', async () => {
+      // Direct helper checks
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '::ffff:127.0.0.1' } }, 0, { trustCfConnectingIp: true }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: false }),
+        '198.51.100.7'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7, 10.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } }, 2, { trustCfConnectingIp: false }),
+        '198.51.100.7'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4' }, socket: { remoteAddress: '127.0.0.1' } }, 2, { trustCfConnectingIp: false }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': 'not-an-ip' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: false }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: true }),
+        '203.0.113.9'
+      );
+
+      // Live server with TRUST_PROXY=1
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { TRUST_PROXY: '1', MAX_WS_PER_IP: '20', RL_DUEL: '2' });
+
+      const hstsRes = await req('GET', '/', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(hstsRes.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+
+      const sockets = [];
+      let stayOpen = 0;
+      let closed1013 = 0;
+      try {
+        await Promise.all(Array.from({ length: 24 }, (_, i) => new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, {
+            headers: { 'X-Forwarded-For': `198.51.100.${i + 1}, 127.0.0.1` },
+          });
+          sockets.push(ws);
+          let done = false;
+          ws.once('open', () => {
+            setTimeout(() => {
+              if (ws.readyState === 1) stayOpen++;
+              if (!done) { done = true; resolve(); }
+            }, 150);
+          });
+          ws.once('close', (code) => {
+            if (code === 1013) closed1013++;
+            if (!done) { done = true; resolve(); }
+          });
+          ws.once('error', () => {
+            if (!done) { done = true; resolve(); }
+          });
+        })));
+        assert.strictEqual(stayOpen, 20, `Expected 20 open WS connections, got ${stayOpen}`);
+        assert.strictEqual(closed1013, 4, `Expected 4 WS connections rejected with 1013, got ${closed1013}`);
+      } finally {
+        for (const ws of sockets) {
+          try { ws.close(); } catch (_) {}
+        }
+      }
+
+      // HTTP rate limit agrees with WS IP extraction under spoofed X-Forwarded-For
+      const statuses = [];
+      for (let i = 0; i < 3; i++) {
+        const r = await req('POST', '/api/demo/duel', {}, { 'X-Forwarded-For': `198.51.100.${i + 50}, 127.0.0.1` });
+        statuses.push(r.status);
+      }
+      assert.strictEqual(statuses[2], 429, `Expected spoofed X-Forwarded-For HTTP requests to share rate-limit bucket, got ${statuses.join(',')}`);
+
+      // Cloudflare CF-Connecting-IP support when TRUST_CF_CONNECTING_IP=1
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { TRUST_PROXY: '1', TRUST_CF_CONNECTING_IP: '1', MAX_WS_PER_IP: '2' });
+      const cfSockets = [];
+      let cfOpen = 0;
+      let cfClosed1013 = 0;
+      try {
+        const specs = [
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.1, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.2, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.3, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.20', 'X-Forwarded-For': '198.51.100.4, 127.0.0.1' },
+        ];
+        await Promise.all(specs.map((headers) => new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers });
+          cfSockets.push(ws);
+          let done = false;
+          ws.once('open', () => {
+            setTimeout(() => {
+              if (ws.readyState === 1) cfOpen++;
+              if (!done) { done = true; resolve(); }
+            }, 150);
+          });
+          ws.once('close', (code) => {
+            if (code === 1013) cfClosed1013++;
+            if (!done) { done = true; resolve(); }
+          });
+          ws.once('error', () => {
+            if (!done) { done = true; resolve(); }
+          });
+        })));
+        assert.strictEqual(cfOpen, 3, `Expected 3 open CF WS connections (2 for .10 + 1 for .20), got ${cfOpen}`);
+        assert.strictEqual(cfClosed1013, 1, `Expected 1 CF WS connection rejected with 1013, got ${cfClosed1013}`);
+      } finally {
+        for (const ws of cfSockets) {
+          try { ws.close(); } catch (_) {}
+        }
+      }
+    });
+
+    // 9. robots.txt, SPA route status codes, and 404 handling (#8)
+    await step('robots.txt, SPA route allowlist, and 404 responses (#8)', async () => {
+      const robots = await req('GET', '/robots.txt');
+      assert.strictEqual(robots.status, 200);
+      assert.ok(robots.headers['content-type'].includes('text/plain'));
+      assert.ok(robots.text.includes('User-agent: *'));
+      assert.ok(robots.text.includes('Allow: /'));
+      assert.ok(robots.text.includes('Disallow: /api/'));
+
+      const home = await req('GET', '/');
+      assert.strictEqual(home.status, 200);
+      assert.ok(home.headers['content-type'].includes('text/html'));
+
+      for (const route of ['/connect', '/rankings', '/history', '/game/opera1858']) {
+        const res = await req('GET', route);
+        assert.strictEqual(res.status, 200, `Expected 200 for ${route}`);
+        assert.ok(res.headers['content-type'].includes('text/html'), `Expected text/html for ${route}`);
+      }
+
+      const missingPage = await req('GET', '/does-not-exist', null, { 'If-None-Match': home.headers.etag });
+      assert.strictEqual(missingPage.status, 404);
+      assert.ok(missingPage.headers['content-type'].includes('text/html'));
+      assert.ok(missingPage.text.includes('<!DOCTYPE html>'));
+
+      for (const missingAsset of ['/sitemap.xml', '/missing.js', '/missing.css']) {
+        const res = await req('GET', missingAsset);
+        assert.strictEqual(res.status, 404, `Expected 404 for ${missingAsset}`);
+        assert.ok(res.headers['content-type'].includes('text/plain'), `Expected text/plain 404 for ${missingAsset}`);
+      }
+
+      const missingApi = await req('GET', '/api/does-not-exist');
+      assert.strictEqual(missingApi.status, 404);
+    });
+
+    // 10. Open Graph, Twitter Card, and theme-color metadata (#12)
+    await step('Open Graph, Twitter Card, and theme-color meta tags (#12)', async () => {
+      const home = await req('GET', '/');
+      assert.strictEqual(home.status, 200);
+      assert.ok(home.text.includes('<meta name="theme-color" content="#181512" />'));
+      assert.ok(home.text.includes('property="og:title"'));
+      assert.ok(home.text.includes('property="og:description"'));
+      assert.ok(home.text.includes('property="og:type" content="website"'));
+      assert.ok(home.text.includes('name="twitter:card" content="summary_large_image"'));
+      assert.ok(home.text.includes('name="twitter:title"'));
+      assert.ok(home.text.includes('name="twitter:description"'));
+
+      const ogImg = home.text.match(/property="og:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
+      const twImg = home.text.match(/name="twitter:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
+      assert.ok(ogImg && ogImg === twImg, 'Expected hashed hero-chess.jpg in og:image and twitter:image');
+      const imgRes = await req('GET', ogImg);
+      assert.strictEqual(imgRes.status, 200);
+      assert.strictEqual(imgRes.headers['content-type'], 'image/jpeg');
     });
 
     const elapsed = Math.round(performance.now() - t0);

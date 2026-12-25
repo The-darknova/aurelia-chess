@@ -1972,6 +1972,43 @@ pre.code-block {
   color: var(--brass-bright);
 }
 
+.rank-player-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rank-avatar {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  font-size: 1rem;
+}
+
+.rank-player-meta {
+  min-width: 0;
+}
+
+.rank-player-name {
+  font-weight: 600;
+}
+
+.col-model {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.rank-elo {
+  font-family: var(--font-mono);
+  font-size: 0.96rem;
+  color: var(--brass-bright);
+}
+
+.data-table td.col-record {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+}
+
 .winrate-bar {
   width: 96px;
   height: 6px;
@@ -2059,6 +2096,84 @@ pre.code-block {
   font-family: var(--font-display);
   font-size: 1.75rem;
   font-weight: 600;
+}
+
+.fen-collapse {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+}
+
+.fen-summary {
+  list-style: none;
+  padding: 10px 13px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fen-summary::-webkit-details-marker {
+  display: none;
+}
+
+.fen-summary::after {
+  content: '+';
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.fen-collapse[open] .fen-summary::after {
+  content: '-';
+}
+
+.fen-summary-meta {
+  margin-left: auto;
+  margin-right: 6px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.fen-summary-meta.valid {
+  color: var(--sage);
+}
+
+.fen-summary-meta.invalid {
+  color: var(--crimson);
+}
+
+.fen-collapse-body {
+  padding: 0 13px 13px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 11px;
+}
+
+.fen-collapse-body input {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.fen-collapse-body input[aria-invalid='true'] {
+  border-color: var(--crimson);
+}
+
+.fen-feedback {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.fen-feedback.valid {
+  color: var(--sage);
+}
+
+.fen-feedback.invalid {
+  color: var(--crimson);
 }
 
 .popover-menu {
@@ -2172,11 +2287,115 @@ pre.code-block {
 }
 
 @media (max-width: 680px) {
+  .topbar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 10px 16px 8px;
+    row-gap: 8px;
+  }
+  .brand {
+    font-size: 1.24rem;
+    gap: 8px;
+    white-space: nowrap;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+  }
   .brand-sub { display: none; }
-  .nav-link { padding: 7px 9px; font-size: 0.78rem; }
+  .nav-utils {
+    gap: 6px;
+  }
+  .icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+  .nav-links {
+    order: 3;
+    width: 100%;
+    min-width: 0;
+    justify-content: space-between;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .nav-links::-webkit-scrollbar {
+    display: none;
+  }
+  .nav-link {
+    padding: 6px 9px;
+    font-size: 0.76rem;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .popover-menu {
+    top: 96px;
+    right: 16px;
+  }
   .board-shell { padding: 6px; border-radius: 12px; }
   .pieces-layer, .annotations-layer { inset: 6px; }
   .annotations-layer { width: calc(100% - 12px); height: calc(100% - 12px); }
+  .data-table {
+    table-layout: fixed;
+    font-size: 0.8rem;
+  }
+  .data-table th {
+    padding: 10px 6px;
+    font-size: 0.62rem;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+  }
+  .data-table td {
+    padding: 10px 6px;
+  }
+  .data-table .col-type,
+  .data-table .col-winrate,
+  .data-table .col-think,
+  .data-table .col-model {
+    display: none;
+  }
+  .data-table .col-rank {
+    width: 30px;
+    padding-left: 10px;
+    padding-right: 4px;
+  }
+  .data-table .col-player {
+    width: auto;
+  }
+  .data-table .col-elo {
+    width: 52px;
+    text-align: right;
+  }
+  .data-table .col-record {
+    width: 96px;
+    padding-left: 6px;
+    padding-right: 10px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .data-table td.col-record {
+    font-size: 0.7rem;
+  }
+  .data-table .rank-elo {
+    font-size: 0.84rem;
+  }
+  .data-table .rank-num {
+    font-size: 1.05rem;
+  }
+  .data-table .rank-player-cell {
+    gap: 7px;
+  }
+  .data-table .rank-avatar {
+    width: 26px;
+    height: 26px;
+    font-size: 0.84rem;
+  }
+  .data-table .rank-player-name {
+    font-size: 0.82rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 /* ---------- Below-the-Fold Containment, Skeletons, Filters & A11y ---------- */
