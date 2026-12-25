@@ -1077,6 +1077,43 @@ async function runTests() {
       assert.strictEqual(imgRes.headers['content-type'], 'image/jpeg');
     });
 
+    // 18. Draw offer, decline, accept, and validation (#13)
+    await step('Draw offer, decline, accept, and validation (#13)', async () => {
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'DrawWhite',
+        blackName: 'DrawBlack',
+      })).data;
+      assert.strictEqual(g.game.drawOffer, null);
+
+      // Invalid action and accept without offer return 400
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/draw`, { action: 'bogus' }, { 'x-seat-token': g.whiteToken })).status, 400);
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/draw`, { action: 'accept' }, { 'x-seat-token': g.blackToken })).status, 400);
+
+      // White offers draw; White cannot accept own offer
+      const offered = await req('POST', `/api/games/${g.id}/draw`, { action: 'offer' }, { 'x-seat-token': g.whiteToken });
+      assert.strictEqual(offered.status, 200);
+      assert.strictEqual(offered.data.game.drawOffer, 'white');
+      assert.strictEqual(offered.data.game.status, 'active');
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/draw`, { action: 'accept' }, { 'x-seat-token': g.whiteToken })).status, 400);
+
+      // Black declines -> clears drawOffer, game remains active
+      const declined = await req('POST', `/api/games/${g.id}/draw`, { action: 'decline' }, { 'x-seat-token': g.blackToken });
+      assert.strictEqual(declined.status, 200);
+      assert.strictEqual(declined.data.game.drawOffer, null);
+      assert.strictEqual(declined.data.game.status, 'active');
+
+      // White offers again -> Black accepts -> 1/2-1/2 draw_agreement
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/draw`, { action: 'offer' }, { 'x-seat-token': g.whiteToken })).status, 200);
+      const accepted = await req('POST', `/api/games/${g.id}/draw`, { action: 'accept' }, { 'x-seat-token': g.blackToken });
+      assert.strictEqual(accepted.status, 200);
+      assert.strictEqual(accepted.data.game.status, 'finished');
+      assert.strictEqual(accepted.data.game.result, '1/2-1/2');
+      assert.strictEqual(accepted.data.game.endReason, 'draw_agreement');
+      assert.strictEqual(accepted.data.game.drawOffer, null);
+      assert.ok(accepted.data.game.pgn.includes('[Result "1/2-1/2"]'), 'Accepted draw PGN must include 1/2-1/2 result');
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {
