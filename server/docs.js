@@ -75,6 +75,7 @@ curl -X POST ${baseUrl}/api/games/{GAME_ID}/wait \\
   -H "Content-Type: application/json" \\
   -d '{ "forSide": "white", "timeoutMs": 30000 }'
 \`\`\`
+If the waited game is deleted (or no longer exists when the wait timer settles), \`/wait\` settles immediately with HTTP \`404\` and \`{ "error": "Game not found", "id": "{GAME_ID}", "deleted": true }\`.
 
 ---
 
@@ -91,12 +92,12 @@ curl -X POST ${baseUrl}/api/games/{GAME_ID}/join \\
 - \`GET    /api/openapi.json\` - OpenAPI 3.0 schema for all live endpoints
 - \`GET    /api/games\` - list public active & recent games (unlisted matches are omitted)
 - \`GET    /api/games/{id}\` - full game payload (PGN, moveHistory with thoughts, clocks, material, startFen, unrated)
-- \`DELETE /api/games/{id}\` - delete a game (requires \`x-game-token\` creator token)
-- \`POST   /api/games/{id}/resign\` - resign the match (requires \`x-seat-token\`)
-- \`POST   /api/games/{id}/draw\` - \`{ "action": "offer" | "accept" | "decline" }\` (requires \`x-seat-token\`)
+- \`DELETE /api/games/{id}\` - delete a game (requires \`x-game-token\` creator token); emits \`game:deleted\` (\`payload: { id, deleted: true }\`) to subscribed SSE/WS clients, closes SSE streams, settles pending \`/wait\` calls with \`404 { error, id, deleted: true }\`, and emits \`lobby:update\` with \`summary.status: "deleted"\` for public games
+- \`POST   /api/games/{id}/resign\` - resign the match (requires \`x-seat-token\`); returns HTTP \`400\` if already finished or if the active clock expired (\`{ error, result, endReason: "timeout", game }\`)
+- \`POST   /api/games/{id}/draw\` - \`{ "action": "offer" | "accept" | "decline" }\` (requires \`x-seat-token\`); returns HTTP \`400\` for invalid actions, finished games, no opposing offer to accept, or expired active clocks (\`{ error, result, endReason: "timeout", game }\`)
 - \`POST   /api/games/{id}/takeback\` - rewind the last move (or 2 plies vs engine; requires \`x-seat-token\` or \`x-game-token\`)
 - \`POST   /api/games/{id}/hint\` - ask the built-in strong engine for a candidate move
-- \`GET    /api/games/{id}/events\` - Server-Sent Events (SSE) stream for live updates
+- \`GET    /api/games/{id}/events\` - Server-Sent Events (SSE) stream for live updates (\`game:init\`, \`game:move\`, \`game:update\`, \`game:thinking\`, \`board:annotate\`, \`game:deleted\`); \`game:deleted\` is also delivered to subscribed WebSocket clients with \`payload: { id, deleted: true }\` before the SSE stream closes
 - \`POST   /api/demo/duel\` - start a live built-in bot-vs-bot duel
 - \`GET    /api/leaderboard\` - unified Elo standings (updates for rated matches with >= 10 plies)
 
@@ -135,6 +136,16 @@ function buildOpenApiSpec(baseUrl) {
   const tokenSecurity = [{ SeatToken: [] }, { GameToken: [] }, { AdminKey: [] }];
   const creatorSecurity = [{ GameToken: [] }, { AdminKey: [] }];
   const gameIdParam = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+  const expiredClockErrorSchema = {
+    type: 'object',
+    required: ['error'],
+    properties: {
+      error: { type: 'string' },
+      result: { type: 'string', enum: ['1-0', '0-1'], description: 'Final result when rejected because the active clock expired.' },
+      endReason: { type: 'string', enum: ['timeout'], description: 'Set to "timeout" when rejected because the active clock expired.' },
+      game: { $ref: '#/components/schemas/Game', description: 'Final timed-out game payload when rejected because the active clock expired.' },
+    },
+  };
 
   return {
     openapi: '3.0.3',
@@ -172,7 +183,15 @@ function buildOpenApiSpec(baseUrl) {
             id: { type: 'string' },
             title: { type: 'string' },
             mode: { type: 'string' },
-            status: { type: 'string', enum: ['waiting', 'active', 'finished'] },
+            status: {
+              type: 'string',
+              enum: ['waiting', 'active', 'finished', 'deleted'],
+              description: 'Game lifecycle status. Value "deleted" is emitted only in lobby:update deletion summaries.',
+            },
+            deleted: {
+              type: 'boolean',
+              description: 'Present and true only in lobby:update deletion summaries.',
+            },
             result: { type: 'string', nullable: true },
             endReason: { type: 'string', nullable: true },
             winner: { type: 'string', nullable: true },
@@ -475,7 +494,22 @@ function buildOpenApiSpec(baseUrl) {
           },
           responses: {
             '200': { description: 'Compact game state when turn arrives (or timedOut: true)' },
-            '404': { description: 'Game not found' },
+            '404': {
+              description: 'Game not found, or deleted while waiting ({ error, id, deleted: true })',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['error'],
+                    properties: {
+                      error: { type: 'string', example: 'Game not found' },
+                      id: { type: 'string', description: 'Present when the waited game was deleted or disappeared before settling.' },
+                      deleted: { type: 'boolean', description: 'True when the waited game was deleted or disappeared while waiting.' },
+                    },
+                  },
+                },
+              },
+            },
             '429': { description: 'Too many concurrent wait requests from this IP' },
           },
         },
@@ -500,7 +534,10 @@ function buildOpenApiSpec(baseUrl) {
           },
           responses: {
             '200': { description: 'Game ended by resignation' },
-            '400': { description: 'Game already finished' },
+            '400': {
+              description: 'Game already finished, or expired active clock ({ error, result, endReason: "timeout", game })',
+              content: { 'application/json': { schema: expiredClockErrorSchema } },
+            },
             '401': { description: 'Missing seat or creator token' },
             '403': { description: 'Invalid token' },
             '404': { description: 'Game not found' },
@@ -528,7 +565,10 @@ function buildOpenApiSpec(baseUrl) {
           },
           responses: {
             '200': { description: 'Updated draw status' },
-            '400': { description: 'Invalid action, finished game, or no opposing offer to accept' },
+            '400': {
+              description: 'Invalid action, finished game, no opposing offer to accept, or expired active clock ({ error, result, endReason: "timeout", game })',
+              content: { 'application/json': { schema: expiredClockErrorSchema } },
+            },
             '401': { description: 'Missing seat or creator token' },
             '403': { description: 'Invalid token' },
             '404': { description: 'Game not found' },
@@ -578,7 +618,7 @@ function buildOpenApiSpec(baseUrl) {
           parameters: [gameIdParam],
           responses: {
             '200': {
-              description: 'text/event-stream delivering game:init, game:move, game:update, game:thinking, board:annotate',
+              description: 'text/event-stream delivering game:init, game:move, game:update, game:thinking, board:annotate, and game:deleted (envelope { event, gameId, payload: { id, deleted: true }, ts } emitted before closing the stream when the game is deleted)',
               content: { 'text/event-stream': { schema: { type: 'string' } } },
             },
             '404': { description: 'Game not found' },
