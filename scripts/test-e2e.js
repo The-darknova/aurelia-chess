@@ -1701,6 +1701,252 @@ async function runTests() {
       }
     });
 
+    // 22. Issue #24: PGN import (standard + custom FEN header), conflicts, rejections & drawn FENs
+    await step('PGN import, fen+pgn conflict, finished/invalid PGN rejection, drawn FENs & MCP parity (#24)', async () => {
+      // Drawn custom starting FENs rejected with clear errors
+      const kvk = await req('POST', '/api/games', { fen: '8/8/8/4k3/8/8/4K3/8 w - - 0 1' });
+      assert.strictEqual(kvk.status, 400);
+      assert.match(kvk.data.error, /insufficient material/i);
+
+      const fiftyFen = await req('POST', '/api/games', { fen: '4k3/8/8/8/8/8/3R4/4K3 w - - 100 60' });
+      assert.strictEqual(fiftyFen.status, 400);
+      assert.match(fiftyFen.data.error, /50-move/i);
+
+      // Mutual exclusivity: fen + pgn -> 400
+      const conflict = await req('POST', '/api/games', {
+        fen: '4k3/8/8/8/8/8/3R4/4K3 w - - 0 1',
+        pgn: '1. e4 e5',
+      });
+      assert.strictEqual(conflict.status, 400);
+      assert.match(conflict.data.error, /both fen and pgn/i);
+
+      // Invalid & already-finished PGNs -> 400
+      const badPgns = [
+        [12345, /string/i],
+        ['not-a-valid-pgn', /invalid pgn/i],
+        ['1. e4 e5 2. Qd8', /invalid pgn/i],
+        ['1. f3 e5 2. g4 Qh4#', /checkmate|finished/i],
+        ['[SetUp "1"]\n[FEN "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"]\n\n*', /stalemate|finished/i],
+        ['[SetUp "1"]\n[FEN "8/8/8/4k3/8/8/4K3/8 w - - 0 1"]\n\n*', /insufficient material/i],
+        ['[SetUp "1"]\n[FEN "4k3/8/8/8/8/8/3R4/4K3 w - - 100 60"]\n\n*', /50-move/i],
+        ['1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8', /threefold repetition/i],
+        ['1. e4 e5 1-0', /finished.*1-0/i],
+        ['[Result "1-0 "]\n\n1. e4 e5', /finished.*1-0/i],
+        ['[Result " 1/2-1/2 "]\n\n1. e4 e5', /finished.*1\/2-1\/2/i],
+        ['[Result "1-0"]\n\n1. e4 e5 *', /finished.*1-0/i],
+        ['[Result "1/2-1/2"]\n\n1. e4 e5', /finished.*1\/2-1\/2/i],
+      ];
+      for (const [pgn, re] of badPgns) {
+        const r = await req('POST', '/api/games', { pgn });
+        assert.strictEqual(r.status, 400, `Expected 400 for PGN ${JSON.stringify(pgn)}, got ${r.status}: ${r.text}`);
+        assert.match(r.data.error, re, `Error mismatch for PGN ${JSON.stringify(pgn)}: ${r.data.error}`);
+      }
+
+      // Valid standard-start PGN import + untrusted header non-reflection
+      const lbSnap = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      const stdPgn = '[Event "<script>alert(1)</script>"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7';
+      const imp = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'PgnImpW',
+        blackName: 'PgnImpB',
+        pgn: stdPgn,
+      });
+      assert.strictEqual(imp.status, 201, imp.text);
+      assert.strictEqual(imp.data.unrated, true);
+      assert.strictEqual(imp.data.game.unrated, true);
+      assert.strictEqual(imp.data.game.moveCount, 10);
+      assert.strictEqual(imp.data.game.moveHistory.length, 10);
+      assert.strictEqual(imp.data.game.startFen, 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+      assert.ok(imp.data.game.pgn.includes('1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 *'));
+      assert.ok(!imp.data.game.title.includes('<script>'));
+      assert.ok(!imp.data.game.pgn.includes('<script>'));
+
+      // Verify persistence across server restart + unrated Elo guard even at 10 plies
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir);
+      const impReloaded = await req('GET', `/api/games/${imp.data.id}`);
+      assert.strictEqual(impReloaded.status, 200);
+      assert.strictEqual(impReloaded.data.moveHistory.length, 10);
+      assert.strictEqual(impReloaded.data.unrated, true);
+      assert.strictEqual((await req('POST', `/api/games/${imp.data.id}/resign`, {}, { 'x-seat-token': imp.data.blackToken })).status, 200);
+      const lbAfterImp = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      assert.deepStrictEqual(lbAfterImp, lbSnap, 'PGN-imported 10-ply game must remain unrated');
+
+      // Valid custom-FEN header PGN import + takeback back to custom startFen
+      const customStart = '4k3/8/8/8/8/8/3R4/4K3 b - - 0 1';
+      const customPgn = `[SetUp "1"]\n[FEN "${customStart}"]\n\n1... Ke7 2. Re2+`;
+      const impCustom = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'PgnCustW',
+        blackName: 'PgnCustB',
+        pgn: customPgn,
+      });
+      assert.strictEqual(impCustom.status, 201, impCustom.text);
+      assert.strictEqual(impCustom.data.unrated, true);
+      assert.strictEqual(impCustom.data.game.startFen, customStart);
+      assert.strictEqual(impCustom.data.game.moveCount, 2);
+      assert.strictEqual(impCustom.data.game.turn, 'b');
+      assert.ok(impCustom.data.game.pgn.includes('[SetUp "1"]'));
+      assert.ok(impCustom.data.game.pgn.includes(`[FEN "${customStart}"]`));
+      assert.ok(impCustom.data.game.pgn.includes('1... Ke7 2. Re2+ *'));
+
+      // Takeback twice returns to customStart
+      assert.strictEqual((await req('POST', `/api/games/${impCustom.data.id}/takeback`, {}, { 'x-seat-token': impCustom.data.whiteToken })).status, 200);
+      const tb2 = await req('POST', `/api/games/${impCustom.data.id}/takeback`, {}, { 'x-seat-token': impCustom.data.blackToken });
+      assert.strictEqual(tb2.status, 200);
+      assert.strictEqual(tb2.data.game.moveCount, 0);
+      assert.strictEqual(tb2.data.game.fen, customStart);
+
+      // MCP advertises pgn & unlisted and imports PGN cleanly
+      const mcpInput = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'chess_create_game', arguments: { mode: 'agent_vs_agent', pgn: '1. d4 d5 2. c4', unlisted: true, whiteName: 'McpPgnW', blackName: 'McpPgnB' } },
+        }),
+      ].join('\n') + '\n';
+      const mcpRaw = execFileSync(process.execPath, [path.join(ROOT, 'mcp-server.js')], {
+        input: mcpInput,
+        env: { ...process.env, AURELIA_API_URL: `http://127.0.0.1:${PORT}` },
+        encoding: 'utf8',
+      });
+      const mcpLines = mcpRaw.trim().split('\n').map((l) => JSON.parse(l));
+      const createTool = mcpLines.find((m) => m.id === 1).result.tools.find((t) => t.name === 'chess_create_game');
+      assert.strictEqual(createTool.inputSchema.properties.pgn.type, 'string');
+      assert.strictEqual(createTool.inputSchema.properties.unlisted.type, 'boolean');
+      const mcpPgnRes = mcpLines.find((m) => m.id === 2);
+      assert.ok(!mcpPgnRes.result.isError);
+      const mcpGame = JSON.parse(mcpPgnRes.result.content[0].text);
+      assert.strictEqual(mcpGame.unrated, true);
+      assert.strictEqual(mcpGame.unlisted, true);
+      assert.strictEqual(mcpGame.game.moveCount, 3);
+
+      // /agents.md documents pgn and parity endpoints
+      const docsMd = (await req('GET', '/agents.md')).text;
+      assert.ok(docsMd.includes('`pgn`'));
+      assert.ok(docsMd.includes('/api/games/{id}/takeback'));
+      assert.ok(docsMd.includes('/api/games/{id}/hint'));
+      assert.ok(docsMd.includes('/api/health'));
+      assert.ok(docsMd.includes('/api/demo/duel'));
+
+      // Timed PGN-imported game leaves clock_deadline_ms NULL until the first new move starts the clock (#24, #27)
+      const impTimed = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'PgnClkW',
+        blackName: 'PgnClkB',
+        timeControl: 'bullet',
+        pgn: '1. e4 e5',
+      });
+      assert.strictEqual(impTimed.status, 201, impTimed.text);
+      const dbPgnClk = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      try {
+        assert.strictEqual(
+          dbPgnClk.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(impTimed.data.id).clock_deadline_ms,
+          null,
+          'Timed PGN import must keep clock_deadline_ms NULL before first new move'
+        );
+        assert.strictEqual((await req('POST', `/api/games/${impTimed.data.id}/move`, { move: 'Nf3' }, { 'x-seat-token': impTimed.data.whiteToken })).status, 200);
+        const clkRow = dbPgnClk.prepare('SELECT clocks_json, clock_deadline_ms FROM games WHERE id = ?').get(impTimed.data.id);
+        const clk = JSON.parse(clkRow.clocks_json);
+        assert.strictEqual(clkRow.clock_deadline_ms, Math.ceil(clk.lastTickAt + Math.max(0, clk.black)));
+      } finally {
+        dbPgnClk.close();
+      }
+      assert.strictEqual((await req('DELETE', `/api/games/${impTimed.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      assert.strictEqual((await req('DELETE', `/api/games/${imp.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${impCustom.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${mcpGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+    });
+
+    // 23. Issue #25: OpenAPI route completeness + CLI harness parity
+    await step('OpenAPI covers all live Express routes and play_cli.js supports draw/takeback/--fen/--unlisted (#25)', async () => {
+      const serverSrc = fs.readFileSync(path.join(ROOT, 'server', 'index.js'), 'utf8');
+      const routeRe = /app\.(get|post|put|patch|delete)\(\s*'([^']+)'/g;
+      const liveRoutes = [];
+      let match;
+      while ((match = routeRe.exec(serverSrc)) !== null) {
+        const method = match[1];
+        const openApiPath = match[2].replace(/:([a-zA-Z0-9_]+)/g, '{$1}');
+        if (!openApiPath.startsWith('/api/') && openApiPath !== '/agents.md') continue;
+        liveRoutes.push({ method, path: openApiPath });
+      }
+      assert.ok(liveRoutes.length >= 19, `Expected >=19 Express API/agent routes, found ${liveRoutes.length}`);
+
+      const spec = (await req('GET', '/api/openapi.json')).data;
+      for (const route of liveRoutes) {
+        assert.ok(spec.paths[route.path], `OpenAPI missing path ${route.path}`);
+        assert.ok(spec.paths[route.path][route.method], `OpenAPI missing ${route.method.toUpperCase()} ${route.path}`);
+      }
+      const createProps = spec.paths['/api/games'].post.requestBody.content['application/json'].schema.properties;
+      assert.strictEqual(createProps.unlisted.type, 'boolean');
+      assert.strictEqual(createProps.pgn.type, 'string');
+      assert.strictEqual(createProps.fen.type, 'string');
+      assert.strictEqual(spec.components.securitySchemes.SeatToken.name, 'x-seat-token');
+      assert.strictEqual(spec.components.securitySchemes.GameToken.name, 'x-game-token');
+      assert.strictEqual(spec.components.schemas.Game.properties.startFen.type, 'string');
+      assert.strictEqual(spec.components.schemas.Game.properties.unrated.type, 'boolean');
+      assert.ok(spec.paths['/api/games/{id}/events'].get.responses['200'].content['text/event-stream']);
+      const moveSchema = spec.paths['/api/games/{id}/move'].post.requestBody.content['application/json'].schema;
+      assert.strictEqual(moveSchema.required, undefined);
+      assert.ok(Array.isArray(moveSchema.anyOf) && moveSchema.anyOf.length === 2);
+
+      // CLI harness smoke tests
+      const cli = (args) => JSON.parse(execFileSync(process.execPath, [path.join(ROOT, 'harness', 'play_cli.js'), ...args], {
+        env: { ...process.env, AURELIA_API_URL: `http://127.0.0.1:${PORT}` },
+        encoding: 'utf8',
+      }));
+      const helpText = execFileSync(process.execPath, [path.join(ROOT, 'harness', 'play_cli.js'), '--help'], {
+        env: { ...process.env, AURELIA_API_URL: `http://127.0.0.1:${PORT}` },
+        encoding: 'utf8',
+      });
+      for (const token of ['human_vs_engine', '--tc', '--fen', '--unlisted', 'draw', 'takeback']) {
+        assert.ok(helpText.includes(token), `CLI --help missing ${token}`);
+      }
+
+      const cliFen = '4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1';
+      const created = cli(['create', '--mode', 'agent_vs_agent', '--tc', 'bullet', '--fen', cliFen, '--unlisted']);
+      assert.strictEqual(created.unlisted, true);
+      assert.strictEqual(created.unrated, true);
+      assert.strictEqual(created.game.timeControl.label, 'Bullet 1+1');
+      assert.strictEqual(created.game.fen, cliFen);
+      const pubList = (await req('GET', '/api/games')).data.games;
+      assert.ok(!pubList.some((g) => g.id === created.id), 'CLI --unlisted game must stay hidden');
+
+      const wJoin = cli(['join', created.id, '--side', 'white', '--name', 'CliWhite']);
+      const bJoin = cli(['join', created.id, '--side', 'black', '--name', 'CliBlack']);
+      assert.strictEqual(wJoin.side, 'white');
+      assert.strictEqual(bJoin.side, 'black');
+
+      const mv = cli(['move', created.id, 'Qd4', '--token', wJoin.token]);
+      assert.strictEqual(mv.ok, true);
+      const tb = cli(['takeback', created.id, '--token', wJoin.token]);
+      assert.strictEqual(tb.ok, true);
+      assert.strictEqual(tb.moveCount, 0);
+      assert.strictEqual(tb.fen, cliFen);
+
+      const offered = cli(['draw', created.id, '--action', 'offer', '--token', wJoin.token]);
+      assert.strictEqual(offered.drawOffer, 'white');
+      const declined = cli(['draw', created.id, '--action', 'decline', '--token', bJoin.token]);
+      assert.strictEqual(declined.drawOffer, null);
+      cli(['draw', created.id, '--action', 'offer', '--token', wJoin.token]);
+      const accepted = cli(['draw', created.id, '--action', 'accept', '--token', bJoin.token]);
+      assert.strictEqual(accepted.status, 'finished');
+      assert.strictEqual(accepted.result, '1/2-1/2');
+      assert.strictEqual(accepted.endReason, 'draw_agreement');
+
+      assert.strictEqual((await req('DELETE', `/api/games/${created.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      // CLI human_vs_engine --side black sets humanSide='black'
+      const hve = cli(['create', '--mode', 'human_vs_engine', '--side', 'black', '--unlisted']);
+      assert.strictEqual(hve.humanSide, 'black');
+      assert.strictEqual(hve.agentSide, null);
+      assert.strictEqual(hve.unlisted, true);
+      assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {

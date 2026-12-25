@@ -26,7 +26,7 @@ function positionKey(fen) {
 }
 
 function getEffectiveStartFen(game) {
-  if (game && (game.initialFen || game.startFen)) return game.initialFen || game.startFen;
+  if (game && (game.startFen || game.initialFen)) return game.startFen || game.initialFen;
   const history = game && Array.isArray(game.moveHistory) ? game.moveHistory : [];
   if (history.length === 0) return (game && game.fen) || STANDARD_START_FEN;
   // Legacy rows created before initial_fen existed: verify move 1 fits standard start
@@ -221,7 +221,7 @@ function buildSeedShowcaseGame() {
     endReason: 'checkmate',
     winner: 'white',
     fen: chess.fen(),
-    initialFen: STANDARD_START_FEN,
+    startFen: STANDARD_START_FEN,
     pgn: chess.pgn(),
     turn: 'b',
     timeControl: { initialMs: 0, incrementMs: 0, label: 'Classical' },
@@ -583,7 +583,7 @@ class Store {
       updatedAtMs,
       game.creatorToken || null,
       game.unlisted ? 1 : 0,
-      game.initialFen || game.startFen || null,
+      game.startFen || game.initialFen || null,
       game.eloRecorded ? 1 : 0,
       game.unrated ? 1 : 0,
       clockDeadlineMs
@@ -614,8 +614,7 @@ class Store {
       updatedAtMs: row.updated_at_ms,
       creatorToken: row.creator_token || null,
       unlisted: Boolean(row.unlisted),
-      initialFen: row.initial_fen || null,
-      startFen: row.initial_fen || STANDARD_START_FEN,
+      startFen: row.initial_fen || null,
       eloRecorded: Boolean(row.elo_recorded),
       unrated: Boolean(row.unrated || (row.initial_fen && row.initial_fen !== STANDARD_START_FEN)),
       clockDeadlineMs: row.clock_deadline_ms ?? null,
@@ -663,8 +662,13 @@ class Store {
     const mode = opts.mode || 'agent_vs_engine';
     const engineLevel = opts.engineLevel || 'club';
     const timeControl = opts.timeControl || { initialMs: 0, incrementMs: 0, label: 'Unlimited' };
+    const rawStartFen = typeof opts.startFen === 'string' && opts.startFen.trim() ? opts.startFen.trim() : null;
     const rawFen = typeof opts.fen === 'string' && opts.fen.trim() ? opts.fen.trim() : null;
-    const startFen = rawFen ? new Chess(rawFen).fen() : STANDARD_START_FEN;
+    const importedMoves = Array.isArray(opts.moveHistory) ? opts.moveHistory : [];
+    const startFen = rawStartFen
+      ? new Chess(rawStartFen).fen()
+      : (!importedMoves.length && rawFen ? new Chess(rawFen).fen() : STANDARD_START_FEN);
+    const currentFen = rawFen ? new Chess(rawFen).fen() : startFen;
     const isCustomFen = startFen !== STANDARD_START_FEN;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -687,10 +691,10 @@ class Store {
       result: null,
       endReason: null,
       winner: null,
-      fen: startFen,
-      initialFen: startFen,
+      fen: currentFen,
+      startFen,
       pgn: '',
-      turn: startFen.split(' ')[1] || 'w',
+      turn: currentFen.split(' ')[1] || 'w',
       timeControl,
       players: {
         white: makeSeat('white', opts.white),
@@ -702,23 +706,40 @@ class Store {
         lastTickAt: null,
       },
       engineLevel,
-      moveHistory: [],
+      moveHistory: importedMoves,
       drawOffer: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       updatedAtMs: nowMs,
       creatorToken: makeToken(),
       unlisted: Boolean(opts.unlisted),
-      startFen,
-      unrated: Boolean(opts.unrated || isCustomFen),
+      unrated: Boolean(opts.unrated || isCustomFen || importedMoves.length > 0),
       eloRecorded: false,
     };
+
+    if (importedMoves.length > 0 || isCustomFen) {
+      game.pgn = buildGamePgn(game);
+    }
 
     if (mode === 'agent_vs_agent' && (!game.players.white.joined || !game.players.black.joined)) {
       game.status = 'waiting';
     }
 
-    this._writeGameRow(game);
+    if (importedMoves.length > 0) {
+      this.db.exec('BEGIN');
+      try {
+        this._writeGameRow(game);
+        for (const m of importedMoves) {
+          this.stmts.insertMove.run(game.id, m.ply, JSON.stringify(m));
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    } else {
+      this._writeGameRow(game);
+    }
     this._cacheSet(game);
     return game;
   }
@@ -891,8 +912,8 @@ class Store {
       game.mode === 'demo' ||
       game.mode === 'showcase' ||
       game.unrated ||
-      (game.initialFen && game.initialFen !== STANDARD_START_FEN) ||
-      (game.startFen && game.startFen !== STANDARD_START_FEN)
+      (game.startFen && game.startFen !== STANDARD_START_FEN) ||
+      (game.initialFen && game.initialFen !== STANDARD_START_FEN)
     ) return false;
     if (game.eloRecorded) return false;
     // Require at least 10 plies (5 full moves) to prevent 0-move resign Elo farming

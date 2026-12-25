@@ -52,12 +52,14 @@ async function main() {
     console.log(`Aurelia Chess CLI Harness (${BASE})
 
 Commands:
-  create [--mode agent_vs_engine|agent_vs_agent|human_vs_agent] [--side white|black|random] [--name NAME] [--level casual|club|strong|master]
-  join   <gameId> [--side auto|white|black] [--name NAME]
-  state  <gameId>
-  move   <gameId> <SAN_or_UCI> [--thought "..."] [--confidence 85] [--token TOKEN]
-  wait   <gameId> [--side white|black] [--timeout 30000]
-  resign <gameId> [--side white|black] [--token TOKEN]
+  create   [--mode agent_vs_engine|agent_vs_agent|human_vs_engine|human_vs_agent] [--side white|black|random] [--name NAME] [--model MODEL] [--level casual|club|strong|master] [--tc unlimited|bullet|blitz|rapid|classical] [--fen "FEN"] [--unlisted]
+  join     <gameId> [--side auto|white|black] [--name NAME] [--model MODEL]
+  state    <gameId>
+  move     <gameId> <SAN_or_UCI> [--thought "..."] [--confidence 85] [--token TOKEN]
+  wait     <gameId> [--side white|black] [--timeout 30000]
+  draw     <gameId> [--action offer|accept|decline] [--side white|black] [--token TOKEN]
+  takeback <gameId> [--token TOKEN]
+  resign   <gameId> [--side white|black] [--token TOKEN]
   list
   leaderboard`);
     return;
@@ -65,23 +67,31 @@ Commands:
 
   switch (cmd) {
     case 'create': {
+      const mode = flags.mode || 'agent_vs_engine';
+      const payload = {
+        mode,
+        agentName: flags.name || 'CLI Agent',
+        agentModel: flags.model || 'CLI Harness',
+        engineLevel: flags.level || 'club',
+        timeControl: flags.tc || 'unlimited',
+        unlisted: flags.unlisted === 'true' || flags.unlisted === '1',
+      };
+      if (mode === 'human_vs_engine') {
+        payload.humanSide = flags.side || 'white';
+      } else {
+        payload.agentSide = flags.side || 'white';
+      }
+      if (flags.fen) payload.fen = flags.fen;
       const data = await req('/api/games', {
         method: 'POST',
-        body: JSON.stringify({
-          mode: flags.mode || 'agent_vs_engine',
-          agentSide: flags.side || 'white',
-          agentName: flags.name || 'CLI Agent',
-          agentModel: flags.model || 'CLI Harness',
-          engineLevel: flags.level || 'club',
-          timeControl: flags.tc || 'unlimited',
-        }),
+        body: JSON.stringify(payload),
       });
       console.log(JSON.stringify(data, null, 2));
       break;
     }
     case 'join': {
       const id = pos[1];
-      const data = await req(`/api/games/${id}/join`, {
+      const data = await req(`/api/games/${encodeURIComponent(id)}/join`, {
         method: 'POST',
         body: JSON.stringify({ side: flags.side || 'auto', name: flags.name || 'CLI Agent', model: flags.model || 'CLI Harness' }),
       });
@@ -89,14 +99,14 @@ Commands:
       break;
     }
     case 'state': {
-      const data = await req(`/api/games/${pos[1]}/state`);
+      const data = await req(`/api/games/${encodeURIComponent(pos[1])}/state`);
       console.log(JSON.stringify(data, null, 2));
       break;
     }
     case 'move': {
       const [, id, move] = pos;
       const headers = flags.token ? { 'x-seat-token': flags.token } : {};
-      const data = await req(`/api/games/${id}/move`, {
+      const data = await req(`/api/games/${encodeURIComponent(id)}/move`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -110,17 +120,65 @@ Commands:
     }
     case 'wait': {
       const id = pos[1];
-      const data = await req(`/api/games/${id}/wait`, {
+      const data = await req(`/api/games/${encodeURIComponent(id)}/wait`, {
         method: 'POST',
         body: JSON.stringify({ forSide: flags.side, timeoutMs: Number(flags.timeout || 30000) }),
       });
       console.log(JSON.stringify(data, null, 2));
       break;
     }
+    case 'draw': {
+      const id = pos[1];
+      if (!id) {
+        console.error('Usage: draw <gameId> [--action offer|accept|decline] [--side white|black] [--token TOKEN]');
+        process.exit(1);
+      }
+      const headers = flags.token ? { 'x-seat-token': flags.token } : {};
+      const data = await req(`/api/games/${encodeURIComponent(id)}/draw`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: flags.action || 'offer',
+          side: flags.side,
+          token: flags.token,
+        }),
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        status: data.game.status,
+        drawOffer: data.game.drawOffer,
+        result: data.game.result,
+        endReason: data.game.endReason,
+      }, null, 2));
+      break;
+    }
+    case 'takeback': {
+      const id = pos[1];
+      if (!id) {
+        console.error('Usage: takeback <gameId> [--token TOKEN]');
+        process.exit(1);
+      }
+      const headers = flags.token ? { 'x-seat-token': flags.token } : {};
+      const data = await req(`/api/games/${encodeURIComponent(id)}/takeback`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ token: flags.token }),
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        moveCount: data.game.moveCount,
+        fen: data.game.fen,
+        turn: data.game.turn,
+        status: data.game.status,
+      }, null, 2));
+      break;
+    }
     case 'resign': {
       const id = pos[1];
-      const data = await req(`/api/games/${id}/resign`, {
+      const headers = flags.token ? { 'x-seat-token': flags.token } : {};
+      const data = await req(`/api/games/${encodeURIComponent(id)}/resign`, {
         method: 'POST',
+        headers,
         body: JSON.stringify({ side: flags.side, token: flags.token }),
       });
       console.log(JSON.stringify({ ok: true, result: data.game.result }, null, 2));
