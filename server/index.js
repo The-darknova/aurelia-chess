@@ -10,7 +10,13 @@ const cors = require('cors');
 const { WebSocketServer } = require('ws');
 const { Chess } = require('chess.js');
 
-const { Store, makeToken } = require('./store');
+const {
+  Store,
+  makeToken,
+  STANDARD_START_FEN,
+  countPositionOccurrences,
+  buildGamePgn,
+} = require('./store');
 const { EnginePool } = require('./engine-pool');
 const {
   securityHeaders,
@@ -481,7 +487,13 @@ function authorizeMove(game, token, isAdmin = false) {
 
 function getEffectiveClocks(game) {
   const clocks = { white: game.clocks.white, black: game.clocks.black };
-  if (game.status === 'active' && game.timeControl.initialMs > 0 && game.clocks.lastTickAt) {
+  if (
+    game.status === 'active' &&
+    game.timeControl.initialMs > 0 &&
+    game.clocks.lastTickAt &&
+    game.moveHistory &&
+    game.moveHistory.length > 0
+  ) {
     const elapsed = Math.max(0, Date.now() - game.clocks.lastTickAt);
     const activeSide = game.turn === 'w' ? 'white' : 'black';
     clocks[activeSide] = Math.max(0, clocks[activeSide] - elapsed);
@@ -504,6 +516,7 @@ function sanitizePlayer(p, includeToken = false) {
 
 function buildPublicGame(game, includeTokens = false) {
   const meta = getFenMeta(game.fen, false);
+  const isRepetition = game.endReason === 'repetition' || countPositionOccurrences(game, game.fen) >= 3;
   const evalCpWhite = game.moveHistory.length
     ? game.moveHistory[game.moveHistory.length - 1].evalCpWhite
     : meta.evalCpWhite;
@@ -521,7 +534,7 @@ function buildPublicGame(game, includeTokens = false) {
     inCheck: meta.inCheck,
     isCheckmate: meta.isCheckmate,
     isStalemate: meta.isStalemate,
-    isDraw: meta.isDraw,
+    isDraw: meta.isDraw || isRepetition,
     timeControl: game.timeControl,
     clocks: getEffectiveClocks(game),
     players: {
@@ -639,7 +652,52 @@ function clearEngineTimer(gameId) {
   }
 }
 
+function flagGameTimeout(game, timedOutSide, now = Date.now()) {
+  const oppSide = timedOutSide === 'white' ? 'black' : 'white';
+  clearEngineTimer(game.id);
+  game.clocks[timedOutSide] = 0;
+  game.clocks.lastTickAt = null;
+  game.status = 'finished';
+  game.winner = oppSide;
+  game.result = oppSide === 'white' ? '1-0' : '0-1';
+  game.endReason = 'timeout';
+  game.drawOffer = null;
+  game.updatedAt = new Date(now).toISOString();
+  game.updatedAtMs = now;
+  game.pgn = buildGamePgn(game);
+  store.save(game);
+  store.recordResult(game);
+
+  const pub = buildPublicGame(game, false);
+  broadcast(game.id, 'game:update', { game: pub });
+  if (!game.unlisted && hasSubscribers(game.id, 'lobby:update')) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
+  notifyWaiters(game);
+  return pub;
+}
+
+function checkActiveTimeout(game, now = Date.now()) {
+  if (!game || game.status !== 'active') return null;
+  if (!game.timeControl || game.timeControl.initialMs <= 0) return null;
+  if (!game.moveHistory || game.moveHistory.length === 0) return null;
+  if (!game.clocks || !game.clocks.lastTickAt) return null;
+  const activeSide = game.turn === 'w' ? 'white' : 'black';
+  const elapsed = Math.max(0, now - game.clocks.lastTickAt);
+  if (game.clocks[activeSide] - elapsed <= 0) {
+    return flagGameTimeout(game, activeSide, now);
+  }
+  return null;
+}
+
 function applyGameMove(game, moveInput, meta = {}) {
+  const now = Date.now();
+  // Check timeout before validating or mutating state so post-flag moves are never committed
+  const timedOutGame = checkActiveTimeout(game, now);
+  if (timedOutGame) {
+    return { timedOut: true, game: timedOutGame };
+  }
+
   const prevEval = game.moveHistory.length
     ? game.moveHistory[game.moveHistory.length - 1].evalCpWhite
     : (fenCache.get(game.fen)?.evalCpWhite ?? evaluateFenFast(game.fen));
@@ -677,22 +735,17 @@ function applyGameMove(game, moveInput, meta = {}) {
     return { error: 'Illegal move', legalMoves: chess.moves(), legalUci: chess.moves({ verbose: true }).map((m) => m.from + m.to + (m.promotion || '')) };
   }
 
-  // Update clock for mover (detect timeout flag before applying increment)
-  const now = Date.now();
+  // Update clock for mover (clocks start ticking after move 1 completes)
   const moverSide = moveObj.color === 'w' ? 'white' : 'black';
-  const oppSide = moverSide === 'white' ? 'black' : 'white';
-  let flagged = false;
-  if (game.timeControl.initialMs > 0 && game.clocks.lastTickAt && game.moveHistory.length > 0) {
-    const elapsed = Math.max(0, now - game.clocks.lastTickAt);
-    const remaining = game.clocks[moverSide] - elapsed;
-    if (remaining <= 0) {
-      game.clocks[moverSide] = 0;
-      flagged = true;
-    } else {
-      game.clocks[moverSide] = remaining + (game.timeControl.incrementMs || 0);
+  if (game.timeControl.initialMs > 0) {
+    if (game.clocks.lastTickAt && game.moveHistory.length > 0) {
+      const elapsed = Math.max(0, now - game.clocks.lastTickAt);
+      game.clocks[moverSide] = Math.max(0, game.clocks[moverSide] - elapsed) + (game.timeControl.incrementMs || 0);
     }
+    game.clocks.lastTickAt = now;
+  } else {
+    game.clocks.lastTickAt = null;
   }
-  game.clocks.lastTickAt = now;
 
   // Eval & quality (single-pass legal move generation via seedFenMeta)
   const afterFen = chess.fen();
@@ -724,53 +777,50 @@ function applyGameMove(game, moveInput, meta = {}) {
   game.fen = afterFen;
   game.turn = chess.turn();
   game.moveHistory.push(entry);
-  game.pgn = chess.pgn();
   game.drawOffer = null;
   game.updatedAt = entry.timestamp;
   game.updatedAtMs = now;
 
   // Check game termination
-  if (flagged) {
-    game.status = 'finished';
-    game.winner = oppSide;
-    game.result = oppSide === 'white' ? '1-0' : '0-1';
-    game.endReason = 'timeout';
-    store.recordResult(game);
-  } else if (postMeta.isCheckmate) {
+  if (postMeta.isCheckmate) {
     game.status = 'finished';
     game.winner = moverSide;
     game.result = moverSide === 'white' ? '1-0' : '0-1';
     game.endReason = 'checkmate';
-    store.recordResult(game);
+    game.clocks.lastTickAt = null;
   } else if (postMeta.isStalemate) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
     game.endReason = 'stalemate';
-    store.recordResult(game);
-  } else if (chess.isThreefoldRepetition()) {
+    game.clocks.lastTickAt = null;
+  } else if (countPositionOccurrences(game, afterFen) >= 3) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
     game.endReason = 'repetition';
-    store.recordResult(game);
+    game.clocks.lastTickAt = null;
   } else if (postMeta.isInsufficient) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
     game.endReason = 'insufficient_material';
-    store.recordResult(game);
+    game.clocks.lastTickAt = null;
   } else if (postMeta.isDraw) {
     game.status = 'finished';
     game.winner = null;
     game.result = '1/2-1/2';
     game.endReason = 'fifty_move_rule';
-    store.recordResult(game);
+    game.clocks.lastTickAt = null;
   } else if (game.status === 'waiting') {
     game.status = 'active';
   }
 
+  game.pgn = buildGamePgn(game);
   store.appendMove(game, entry);
+  if (game.status === 'finished') {
+    store.recordResult(game);
+  }
 
   const pub = buildPublicGame(game, false);
   if (hasSubscribers(game.id, 'game:move')) {
@@ -1209,10 +1259,12 @@ app.post('/api/games/:id/resign', rlMutate, (req, res) => {
   game.winner = winner;
   game.result = winner === 'white' ? '1-0' : '0-1';
   game.endReason = 'resignation';
+  game.clocks.lastTickAt = null;
   game.updatedAt = new Date().toISOString();
   game.updatedAtMs = Date.now();
-  store.recordResult(game);
+  game.pgn = buildGamePgn(game);
   store.save(game);
+  store.recordResult(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -1251,7 +1303,7 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
         game.endReason = 'draw_agreement';
         game.winner = null;
         game.drawOffer = null;
-        store.recordResult(game);
+        game.clocks.lastTickAt = null;
       } else {
         game.drawOffer = null;
       }
@@ -1263,14 +1315,20 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
     game.endReason = 'draw_agreement';
     game.winner = null;
     game.drawOffer = null;
-    store.recordResult(game);
+    game.clocks.lastTickAt = null;
   } else if (action === 'decline') {
     game.drawOffer = null;
   }
 
   game.updatedAt = new Date().toISOString();
   game.updatedAtMs = Date.now();
+  if (game.status === 'finished') {
+    game.pgn = buildGamePgn(game);
+  }
   store.save(game);
+  if (game.status === 'finished') {
+    store.recordResult(game);
+  }
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -1292,6 +1350,12 @@ app.post('/api/games/:id/hint', rlHint, async (req, res) => {
 app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   const game = store.getGame(req.params.id);
   if (!game) return res.status(404).json({ error: 'Game not found' });
+  if (game.id === 'opera1858' || game.mode === 'showcase') {
+    return res.status(400).json({ error: 'Takebacks are not allowed on showcase games' });
+  }
+  if (game.status === 'finished') {
+    return res.status(400).json({ error: 'Cannot take back moves in a finished game' });
+  }
   if (game.moveHistory.length === 0) return res.status(400).json({ error: 'No moves to take back' });
 
   const token = extractToken(req);
@@ -1302,29 +1366,36 @@ app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   }
   clearEngineTimer(game.id);
 
-  // If playing vs engine, pop 2 plies if possible so it's human's turn again
+  // If playing vs engine, pop 2 plies if possible so it's the non-engine player's turn again
   const isVsEngine = game.players.white.type === 'engine' || game.players.black.type === 'engine';
-  const popCount = isVsEngine && game.moveHistory.length >= 2 && game.status !== 'finished' ? 2 : 1;
+  const popCount = isVsEngine && game.moveHistory.length >= 2 ? 2 : 1;
   for (let i = 0; i < popCount && game.moveHistory.length > 0; i++) {
     game.moveHistory.pop();
   }
 
   const prev = game.moveHistory[game.moveHistory.length - 1];
-  const chess = new Chess();
-  for (const m of game.moveHistory) chess.move(m.san);
-  game.fen = prev ? prev.fen : chess.fen();
-  game.pgn = chess.pgn();
-  game.turn = chess.turn();
+  const startFen = game.initialFen || STANDARD_START_FEN;
+  game.fen = prev ? prev.fen : startFen;
+  game.turn = game.fen.split(' ')[1] || 'w';
   game.status = 'active';
   game.result = null;
   game.winner = null;
   game.endReason = null;
+  game.drawOffer = null;
+  game.clocks.lastTickAt = game.moveHistory.length > 0 && game.timeControl.initialMs > 0 ? Date.now() : null;
   game.updatedAt = new Date().toISOString();
   game.updatedAtMs = Date.now();
+  game.pgn = buildGamePgn(game);
   store.syncTakeback(game);
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
+  if (!game.unlisted && hasSubscribers(game.id, 'lobby:update')) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
+  if (game.status === 'active') {
+    maybeScheduleEngineMove(game);
+  }
   res.json({ game: pub });
 });
 
@@ -1418,6 +1489,19 @@ const wsHeartbeat = setInterval(() => {
   }
 }, 30_000);
 if (wsHeartbeat.unref) wsHeartbeat.unref();
+
+// Lightweight active-clock timeout sweeper flags expired timed games even when no move arrives
+const timeoutSweepInterval = setInterval(() => {
+  try {
+    const now = Date.now();
+    const ids = store.listActiveTimedGameIds();
+    for (const id of ids) {
+      const game = store.getGame(id);
+      if (game) checkActiveTimeout(game, now);
+    }
+  } catch (_) {}
+}, 1000);
+if (timeoutSweepInterval.unref) timeoutSweepInterval.unref();
 
 wss.on('connection', (ws, req) => {
   // Optional origin enforcement for browser clients when PUBLIC_BASE_URL is configured
@@ -1524,6 +1608,7 @@ app.use((err, _req, res, _next) => {
 function gracefulShutdown(sig) {
   console.log(`\n  ✦  Received ${sig}, flushing store…`);
   clearInterval(wsHeartbeat);
+  clearInterval(timeoutSweepInterval);
   clearInterval(pruneInterval);
   store.close();
   for (const id of engineTimers.keys()) clearEngineTimer(id);
