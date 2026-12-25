@@ -1947,6 +1947,54 @@ async function runTests() {
       assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
+    await step('Resign clears drawOffer and DELETE emits UI deletion WS payloads (#35)', async () => {
+      const g = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'ResignDrawW', blackName: 'ResignDrawB' })).data;
+      const offer = await req('POST', `/api/games/${g.id}/draw`, { action: 'offer' }, { 'x-seat-token': g.whiteToken });
+      assert.strictEqual(offer.status, 200);
+      assert.strictEqual(offer.data.game.drawOffer, 'white');
+
+      const resign = await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.whiteToken });
+      assert.strictEqual(resign.status, 200);
+      assert.strictEqual(resign.data.game.status, 'finished');
+      assert.strictEqual(resign.data.game.endReason, 'resignation');
+      assert.strictEqual(resign.data.game.drawOffer, null, 'Resignation must clear drawOffer in response');
+
+      const reread = await req('GET', `/api/games/${g.id}`);
+      assert.strictEqual(reread.status, 200);
+      assert.strictEqual(reread.data.drawOffer, null, 'Cleared drawOffer must persist on GET /api/games/:id');
+      const rereadState = await req('GET', `/api/games/${g.id}/state`);
+      assert.strictEqual(rereadState.status, 200);
+      assert.strictEqual(rereadState.data.drawOffer, null, 'Cleared drawOffer must persist on GET /api/games/:id/state');
+
+      const gameWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${g.id}`);
+      const lobbyWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const gameEvents = [];
+      const lobbyEvents = [];
+      gameWs.on('message', (raw) => gameEvents.push(JSON.parse(raw.toString())));
+      lobbyWs.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      try {
+        await Promise.all([
+          new Promise((resolve, reject) => { gameWs.once('open', resolve); gameWs.once('error', reject); }),
+          new Promise((resolve, reject) => { lobbyWs.once('open', resolve); lobbyWs.once('error', reject); }),
+        ]);
+
+        assert.strictEqual((await req('DELETE', `/api/games/${g.id}`, null, { 'x-game-token': g.creatorToken })).status, 200);
+        await new Promise((r) => setTimeout(r, 120));
+
+        assert.ok(
+          gameEvents.some((m) => m.event === 'game:deleted' && m.gameId === g.id && m.payload?.id === g.id && m.payload?.deleted === true),
+          'Game WS must emit game:deleted with payload.id and deleted=true'
+        );
+        assert.ok(
+          lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === g.id && m.payload?.id === g.id && m.payload?.deleted === true && m.payload?.summary?.status === 'deleted'),
+          'Lobby WS must emit lobby:update deletion payload with payload.id, deleted=true, and summary.status=deleted'
+        );
+      } finally {
+        gameWs.close();
+        lobbyWs.close();
+      }
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {

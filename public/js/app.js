@@ -114,6 +114,16 @@
   function getGameTokens(gameId) {
     return readTokenVault()[gameId] || null;
   }
+  function deleteGameTokens(gameId) {
+    if (!gameId) return;
+    try {
+      const vault = readTokenVault();
+      if (Object.prototype.hasOwnProperty.call(vault, gameId)) {
+        delete vault[gameId];
+        localStorage.setItem(TOKEN_STORE_KEY, JSON.stringify(vault));
+      }
+    } catch (_) {}
+  }
   function pickSeatToken(game, preferredSide = null) {
     const t = getGameTokens(game.id);
     if (!t) return null;
@@ -190,6 +200,47 @@
     renderRoute();
   }
 
+  // Lightweight lobby WebSocket subscription for live game deletion updates.
+  function connectLobbyWs(onGameDeleted) {
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${wsProto}//${window.location.host}/ws`;
+    let socket = null;
+    let closed = false;
+    try {
+      socket = new WebSocket(wsUrl);
+      socket.onmessage = (ev) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (
+            msg.event === 'lobby:update' &&
+            (msg.payload?.deleted || msg.payload?.summary?.status === 'deleted')
+          ) {
+            const deletedId = msg.payload?.id || msg.gameId || msg.payload?.summary?.id;
+            if (deletedId) onGameDeleted(deletedId);
+          } else if (msg.event === 'game:deleted') {
+            const deletedId = msg.payload?.id || msg.gameId;
+            if (deletedId) onGameDeleted(deletedId);
+          }
+        } catch (_) {}
+      };
+      socket.onerror = () => {};
+    } catch (_) {}
+    return () => {
+      closed = true;
+      if (socket) {
+        try {
+          socket.onopen = null;
+          socket.onmessage = null;
+          socket.onerror = null;
+          socket.onclose = null;
+          if (socket.readyState === 0 || socket.readyState === 1) socket.close();
+        } catch (_) {}
+        socket = null;
+      }
+    };
+  }
+
   function updateNavActive(pathname) {
     document.querySelectorAll('.nav-link').forEach((el) => {
       const target = el.getAttribute('data-nav');
@@ -260,18 +311,18 @@
           </div>
         </div>
         <div class="field">
-          <label>Piece Set</label>
-          <div class="seg-group">
-            <button class="seg-btn ${curPiece === 'sculpted' ? 'active' : ''}" data-piece="sculpted">Sculpted</button>
-            <button class="seg-btn ${curPiece === 'architect' ? 'active' : ''}" data-piece="architect">Architect</button>
+          <label id="settings-piece-label">Piece Set</label>
+          <div class="seg-group" role="group" aria-labelledby="settings-piece-label">
+            <button type="button" class="seg-btn ${curPiece === 'sculpted' ? 'active' : ''}" data-piece="sculpted" aria-pressed="${curPiece === 'sculpted'}">Sculpted</button>
+            <button type="button" class="seg-btn ${curPiece === 'architect' ? 'active' : ''}" data-piece="architect" aria-pressed="${curPiece === 'architect'}">Architect</button>
           </div>
         </div>
         <div class="field">
-          <label>Acoustics</label>
-          <div class="seg-group">
-            <button class="seg-btn ${curSound === 'walnut' ? 'active' : ''}" data-sound="walnut">Walnut</button>
-            <button class="seg-btn ${curSound === 'marble' ? 'active' : ''}" data-sound="marble">Marble</button>
-            <button class="seg-btn ${curSound === 'minimal' ? 'active' : ''}" data-sound="minimal">Soft</button>
+          <label id="settings-sound-label">Acoustics</label>
+          <div class="seg-group" role="group" aria-labelledby="settings-sound-label">
+            <button type="button" class="seg-btn ${curSound === 'walnut' ? 'active' : ''}" data-sound="walnut" aria-pressed="${curSound === 'walnut'}">Walnut</button>
+            <button type="button" class="seg-btn ${curSound === 'marble' ? 'active' : ''}" data-sound="marble" aria-pressed="${curSound === 'marble'}">Marble</button>
+            <button type="button" class="seg-btn ${curSound === 'minimal' ? 'active' : ''}" data-sound="minimal" aria-pressed="${curSound === 'minimal'}">Soft</button>
           </div>
         </div>
         <div class="field">
@@ -297,14 +348,22 @@
       b.addEventListener('click', () => {
         localStorage.setItem('aurelia_piece_style', b.dataset.piece);
         activeBoardRef?.setPieceStyle(b.dataset.piece);
-        popoverRoot.querySelectorAll('[data-piece]').forEach((x) => x.classList.toggle('active', x === b));
+        popoverRoot.querySelectorAll('[data-piece]').forEach((x) => {
+          const active = x === b;
+          x.classList.toggle('active', active);
+          x.setAttribute('aria-pressed', String(active));
+        });
       });
     });
     popoverRoot.querySelectorAll('[data-sound]').forEach((b) => {
       b.addEventListener('click', () => {
         window.AureliaSound.setPreset(b.dataset.sound);
         window.AureliaSound.playMove();
-        popoverRoot.querySelectorAll('[data-sound]').forEach((x) => x.classList.toggle('active', x === b));
+        popoverRoot.querySelectorAll('[data-sound]').forEach((x) => {
+          const active = x === b;
+          x.classList.toggle('active', active);
+          x.setAttribute('aria-pressed', String(active));
+        });
       });
     });
     popoverRoot.querySelector('#vol-slider').addEventListener('input', (e) => {
@@ -385,30 +444,30 @@
             <input type="text" id="nm-name" value="Guest Player" maxlength="32" data-autofocus />
           </div>
           <div class="field">
-            <label>Play As</label>
-            <div class="seg-group" id="nm-side">
-              <button class="seg-btn active" data-val="white">White</button>
-              <button class="seg-btn" data-val="random">Random</button>
-              <button class="seg-btn" data-val="black">Black</button>
+            <label id="nm-side-label">Play As</label>
+            <div class="seg-group" id="nm-side" role="group" aria-labelledby="nm-side-label">
+              <button type="button" class="seg-btn ${side === 'white' ? 'active' : ''}" data-val="white" aria-pressed="${side === 'white'}">White</button>
+              <button type="button" class="seg-btn ${side === 'random' ? 'active' : ''}" data-val="random" aria-pressed="${side === 'random'}">Random</button>
+              <button type="button" class="seg-btn ${side === 'black' ? 'active' : ''}" data-val="black" aria-pressed="${side === 'black'}">Black</button>
             </div>
           </div>
           <div class="field">
-            <label>AI Strength</label>
-            <div class="seg-group" id="nm-level">
-              <button class="seg-btn" data-val="casual">Casual</button>
-              <button class="seg-btn active" data-val="club">Club</button>
-              <button class="seg-btn" data-val="strong">Strong</button>
-              <button class="seg-btn" data-val="master">Master</button>
+            <label id="nm-level-label">AI Strength</label>
+            <div class="seg-group" id="nm-level" role="group" aria-labelledby="nm-level-label">
+              <button type="button" class="seg-btn ${level === 'casual' ? 'active' : ''}" data-val="casual" aria-pressed="${level === 'casual'}">Casual</button>
+              <button type="button" class="seg-btn ${level === 'club' ? 'active' : ''}" data-val="club" aria-pressed="${level === 'club'}">Club</button>
+              <button type="button" class="seg-btn ${level === 'strong' ? 'active' : ''}" data-val="strong" aria-pressed="${level === 'strong'}">Strong</button>
+              <button type="button" class="seg-btn ${level === 'master' ? 'active' : ''}" data-val="master" aria-pressed="${level === 'master'}">Master</button>
             </div>
           </div>
           <div class="field">
-            <label>Time Control</label>
-            <div class="seg-group" id="nm-tc" style="flex-wrap:wrap;">
-              <button class="seg-btn active" data-val="unlimited" style="flex:1 0 auto;white-space:nowrap;">Unlimited</button>
-              <button class="seg-btn" data-val="bullet" style="flex:1 0 auto;white-space:nowrap;">1+1</button>
-              <button class="seg-btn" data-val="blitz" style="flex:1 0 auto;white-space:nowrap;">3+2</button>
-              <button class="seg-btn" data-val="rapid" style="flex:1 0 auto;white-space:nowrap;">10+5</button>
-              <button class="seg-btn" data-val="classical" style="flex:1 0 auto;white-space:nowrap;">30+0</button>
+            <label id="nm-tc-label">Time Control</label>
+            <div class="seg-group" id="nm-tc" role="group" aria-labelledby="nm-tc-label" style="flex-wrap:wrap;">
+              <button type="button" class="seg-btn ${tc === 'unlimited' ? 'active' : ''}" data-val="unlimited" aria-pressed="${tc === 'unlimited'}" style="flex:1 0 auto;white-space:nowrap;">Unlimited</button>
+              <button type="button" class="seg-btn ${tc === 'bullet' ? 'active' : ''}" data-val="bullet" aria-pressed="${tc === 'bullet'}" style="flex:1 0 auto;white-space:nowrap;">1+1</button>
+              <button type="button" class="seg-btn ${tc === 'blitz' ? 'active' : ''}" data-val="blitz" aria-pressed="${tc === 'blitz'}" style="flex:1 0 auto;white-space:nowrap;">3+2</button>
+              <button type="button" class="seg-btn ${tc === 'rapid' ? 'active' : ''}" data-val="rapid" aria-pressed="${tc === 'rapid'}" style="flex:1 0 auto;white-space:nowrap;">10+5</button>
+              <button type="button" class="seg-btn ${tc === 'classical' ? 'active' : ''}" data-val="classical" aria-pressed="${tc === 'classical'}" style="flex:1 0 auto;white-space:nowrap;">30+0</button>
             </div>
           </div>
           <details class="fen-collapse" id="nm-fen-details">
@@ -455,18 +514,26 @@
       if (e.target.id === 'new-match-modal') close(true);
     });
 
-    const wireSeg = (id, cb) => {
-      modalRoot.querySelectorAll(`#${id} .seg-btn`).forEach((btn) => {
+    const wireSeg = (id, getVal, cb) => {
+      const buttons = Array.from(modalRoot.querySelectorAll(`#${id} .seg-btn`));
+      const sync = (val) => {
+        buttons.forEach((x) => {
+          const active = x.dataset.val === val;
+          x.classList.toggle('active', active);
+          x.setAttribute('aria-pressed', String(active));
+        });
+      };
+      buttons.forEach((btn) => {
         btn.onclick = () => {
-          modalRoot.querySelectorAll(`#${id} .seg-btn`).forEach((x) => x.classList.remove('active'));
-          btn.classList.add('active');
           cb(btn.dataset.val);
+          sync(btn.dataset.val);
         };
       });
+      sync(getVal());
     };
-    wireSeg('nm-side', (v) => (side = v));
-    wireSeg('nm-level', (v) => (level = v));
-    wireSeg('nm-tc', (v) => (tc = v));
+    wireSeg('nm-side', () => side, (v) => (side = v));
+    wireSeg('nm-level', () => level, (v) => (level = v));
+    wireSeg('nm-tc', () => tc, (v) => (tc = v));
 
     const fenInput = modalRoot.querySelector('#nm-fen');
     const fenFeedback = modalRoot.querySelector('#nm-fen-feedback');
@@ -852,11 +919,19 @@
     document.getElementById('hero-launch-duel').onclick = startDuel;
     document.getElementById('card-duel').onclick = startDuel;
 
-    // Load recent games
-    api('/api/games').then(({ games }) => {
+    // Load recent games and keep them synced on live deletion via lobby WS
+    let homeDisposed = false;
+    let recentGames = [];
+    const deletedBeforeLoad = new Set();
+    const renderRecentGrid = () => {
       const grid = document.getElementById('home-recent-grid');
-      if (!grid) return;
-      grid.innerHTML = games.slice(0, 4).map((g) => `
+      if (!grid || homeDisposed) return;
+      const visible = recentGames.slice(0, 4);
+      if (!visible.length) {
+        grid.innerHTML = `<div style="grid-column:1/-1;padding:36px;text-align:center;color:var(--text-muted);border:1px dashed var(--border-default);border-radius:var(--radius-md);">No matches found.</div>`;
+        return;
+      }
+      grid.innerHTML = visible.map((g) => `
         <div class="game-card" data-open="/game/${esc(g.id)}">
           ${renderMiniBoardHtml(g.fen)}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -872,6 +947,21 @@
       grid.querySelectorAll('[data-open]').forEach((card) => {
         card.onclick = () => navigate(card.dataset.open);
       });
+    };
+    const cleanupLobbyWs = connectLobbyWs((deletedId) => {
+      if (homeDisposed) return;
+      deletedBeforeLoad.add(deletedId);
+      const next = recentGames.filter((g) => g.id !== deletedId);
+      if (next.length !== recentGames.length) {
+        recentGames = next;
+        renderRecentGrid();
+      }
+    });
+
+    api('/api/games').then(({ games }) => {
+      if (homeDisposed) return;
+      recentGames = (games || []).filter((g) => !deletedBeforeLoad.has(g.id));
+      renderRecentGrid();
     }).catch(() => {});
 
     // Autoplaying Featured Demo Board (uses seeded Opera Game)
@@ -934,11 +1024,30 @@
       timer = setTimeout(stepDemo, speedMs);
     }
 
+    // Pause autoplay when tab is hidden or board scrolls out of view
+    const onVisibility = () => {
+      if (document.hidden) stopTimer();
+      else if (canAutoplay()) stepDemo();
+    };
+    let viewObserver = null;
+
+    activeCleanup = () => {
+      homeDisposed = true;
+      cleanupLobbyWs();
+      stopTimer();
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (viewObserver) viewObserver.disconnect();
+      board.destroy();
+      activeBoardRef = null;
+    };
+
     try {
       const showcase = await api('/api/games/opera1858');
+      if (homeDisposed) return;
       demoMoves = showcase.moveHistory || [];
       if (demoMoves.length) stepDemo();
     } catch (_) {}
+    if (homeDisposed) return;
 
     document.getElementById('feat-toggle').onclick = (e) => {
       playing = !playing;
@@ -968,13 +1077,7 @@
     });
     syncFeatCam();
 
-    // Pause autoplay when tab is hidden or board scrolls out of view
-    const onVisibility = () => {
-      if (document.hidden) stopTimer();
-      else if (canAutoplay()) stepDemo();
-    };
     document.addEventListener('visibilitychange', onVisibility);
-    let viewObserver = null;
     if ('IntersectionObserver' in window) {
       viewObserver = new IntersectionObserver((entries) => {
         const entry = entries[0];
@@ -985,14 +1088,6 @@
       }, { threshold: 0.05 });
       viewObserver.observe(mount);
     }
-
-    activeCleanup = () => {
-      stopTimer();
-      document.removeEventListener('visibilitychange', onVisibility);
-      if (viewObserver) viewObserver.disconnect();
-      board.destroy();
-      activeBoardRef = null;
-    };
   }
 
   // ---------- LIVE MATCH THEATER VIEW (/game/:id) ----------
@@ -1088,6 +1183,7 @@
     `;
 
     let disposed = false;
+    let deleted = false;
     let ws = null;
     let reconnectTimer = null;
     let reconnectAttempt = 0;
@@ -1885,7 +1981,7 @@
     }
 
     function scheduleReconnect() {
-      if (disposed || reconnectTimer || game.status === 'finished') return;
+      if (disposed || deleted || reconnectTimer || game.status === 'finished') return;
       wsState = 'reconnecting';
       renderStatusBadge();
       const baseDelay = Math.min(10_000, 1000 * Math.pow(2, reconnectAttempt));
@@ -1897,8 +1993,33 @@
       }, baseDelay + jitter);
     }
 
+    function handleGameDeleted() {
+      if (disposed || deleted) return;
+      deleted = true;
+      wsState = 'closed';
+      clearReconnectTimer();
+      resetResignConfirm();
+      stopReplay();
+      if (clockInterval) { clearInterval(clockInterval); clockInterval = null; }
+      board.clearPremove('system');
+      if (ws) {
+        const sock = ws;
+        ws = null;
+        try {
+          sock.onopen = null;
+          sock.onmessage = null;
+          sock.onerror = null;
+          sock.onclose = null;
+          if (sock.readyState === 0 || sock.readyState === 1) sock.close();
+        } catch (_) {}
+      }
+      deleteGameTokens(game.id);
+      toast('This match was deleted. Returning to Games & Replays.');
+      navigate('/history');
+    }
+
     function connectWs() {
-      if (disposed || game.status === 'finished') return;
+      if (disposed || deleted || game.status === 'finished') return;
       clearReconnectTimer();
       if (ws) {
         try {
@@ -1920,16 +2041,20 @@
       ws = socket;
 
       socket.onopen = () => {
-        if (disposed || socket !== ws) return;
+        if (disposed || deleted || socket !== ws) return;
         reconnectAttempt = 0;
         wsState = 'connected';
         renderStatusBadge();
       };
 
       socket.onmessage = (ev) => {
-        if (disposed || socket !== ws) return;
+        if (disposed || deleted || socket !== ws) return;
         try {
           const msg = JSON.parse(ev.data);
+          if (msg.event === 'game:deleted') {
+            handleGameDeleted();
+            return;
+          }
           if (msg.event === 'game:init' && msg.payload) {
             const prevLen = game.moveHistory.length;
             const incoming = msg.payload;
@@ -1959,7 +2084,7 @@
       socket.onerror = () => {};
 
       socket.onclose = () => {
-        if (disposed || socket !== ws) return;
+        if (disposed || deleted || socket !== ws) return;
         ws = null;
         if (game.status === 'finished') {
           wsState = 'closed';
@@ -1971,7 +2096,7 @@
     }
 
     const onNetworkOnline = () => {
-      if (disposed || game.status === 'finished') return;
+      if (disposed || deleted || game.status === 'finished') return;
       if (!ws || ws.readyState > 1) {
         reconnectAttempt = 0;
         connectWs();
@@ -1989,7 +2114,7 @@
     // Live clock ticking display (starts only after move 1)
     if (clockInterval) clearInterval(clockInterval);
     clockInterval = setInterval(() => {
-      if (!game || game.status !== 'active' || !game.timeControl?.initialMs || !(game.moveHistory && game.moveHistory.length > 0)) return;
+      if (disposed || deleted || !game || game.status !== 'active' || !game.timeControl?.initialMs || !(game.moveHistory && game.moveHistory.length > 0)) return;
       const side = game.turn === 'w' ? 'white' : 'black';
       const cur = Math.max(0, (game.clocks[side] || 0) - 1000);
       game.clocks[side] = cur;
@@ -2108,11 +2233,11 @@
         <div class="connect-layout">
           <div class="form-panel">
             <div class="field">
-              <label>Opponent</label>
-              <div class="seg-group" id="ca-opp">
-                <button class="seg-btn ${state.opponent === 'engine' ? 'active' : ''}" data-val="engine">Built-in Engine</button>
-                <button class="seg-btn ${state.opponent === 'human' ? 'active' : ''}" data-val="human">Me (Human)</button>
-                <button class="seg-btn ${state.opponent === 'agent' ? 'active' : ''}" data-val="agent">Another Agent</button>
+              <label id="ca-opp-label">Opponent</label>
+              <div class="seg-group" id="ca-opp" role="group" aria-labelledby="ca-opp-label">
+                <button type="button" class="seg-btn ${state.opponent === 'engine' ? 'active' : ''}" data-val="engine" aria-pressed="${state.opponent === 'engine'}">Built-in Engine</button>
+                <button type="button" class="seg-btn ${state.opponent === 'human' ? 'active' : ''}" data-val="human" aria-pressed="${state.opponent === 'human'}">Me (Human)</button>
+                <button type="button" class="seg-btn ${state.opponent === 'agent' ? 'active' : ''}" data-val="agent" aria-pressed="${state.opponent === 'agent'}">Another Agent</button>
               </div>
             </div>
             <div class="field" id="ca-single-name-wrap">
@@ -2130,20 +2255,20 @@
               </div>
             </div>
             <div class="field" id="ca-side-wrap">
-              <label>Agent Plays</label>
-              <div class="seg-group" id="ca-side">
-                <button class="seg-btn active" data-val="white">White</button>
-                <button class="seg-btn" data-val="random">Random</button>
-                <button class="seg-btn" data-val="black">Black</button>
+              <label id="ca-side-label">Agent Plays</label>
+              <div class="seg-group" id="ca-side" role="group" aria-labelledby="ca-side-label">
+                <button type="button" class="seg-btn ${state.side === 'white' ? 'active' : ''}" data-val="white" aria-pressed="${state.side === 'white'}">White</button>
+                <button type="button" class="seg-btn ${state.side === 'random' ? 'active' : ''}" data-val="random" aria-pressed="${state.side === 'random'}">Random</button>
+                <button type="button" class="seg-btn ${state.side === 'black' ? 'active' : ''}" data-val="black" aria-pressed="${state.side === 'black'}">Black</button>
               </div>
             </div>
             <div class="field" id="ca-level-wrap">
-              <label>Engine Difficulty</label>
-              <div class="seg-group" id="ca-level">
-                <button class="seg-btn" data-val="casual">Casual</button>
-                <button class="seg-btn active" data-val="club">Club</button>
-                <button class="seg-btn" data-val="strong">Strong</button>
-                <button class="seg-btn" data-val="master">Master</button>
+              <label id="ca-level-label">Engine Difficulty</label>
+              <div class="seg-group" id="ca-level" role="group" aria-labelledby="ca-level-label">
+                <button type="button" class="seg-btn ${state.level === 'casual' ? 'active' : ''}" data-val="casual" aria-pressed="${state.level === 'casual'}">Casual</button>
+                <button type="button" class="seg-btn ${state.level === 'club' ? 'active' : ''}" data-val="club" aria-pressed="${state.level === 'club'}">Club</button>
+                <button type="button" class="seg-btn ${state.level === 'strong' ? 'active' : ''}" data-val="strong" aria-pressed="${state.level === 'strong'}">Strong</button>
+                <button type="button" class="seg-btn ${state.level === 'master' ? 'active' : ''}" data-val="master" aria-pressed="${state.level === 'master'}">Master</button>
               </div>
             </div>
             <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
@@ -2406,11 +2531,18 @@ while True:
     }
 
     const wireSeg = (id, key) => {
-      document.querySelectorAll(`#${id} .seg-btn`).forEach((btn) => {
+      const buttons = Array.from(document.querySelectorAll(`#${id} .seg-btn`));
+      const sync = () => {
+        buttons.forEach((x) => {
+          const active = x.dataset.val === state[key];
+          x.classList.toggle('active', active);
+          x.setAttribute('aria-pressed', String(active));
+        });
+      };
+      buttons.forEach((btn) => {
         btn.onclick = () => {
-          document.querySelectorAll(`#${id} .seg-btn`).forEach((x) => x.classList.remove('active'));
-          btn.classList.add('active');
           state[key] = btn.dataset.val;
+          sync();
           if (key === 'opponent') {
             state.created = null;
             document.getElementById('ca-live-banner').innerHTML = '';
@@ -2419,6 +2551,7 @@ while True:
           updateSnippet();
         };
       });
+      sync();
     };
     wireSeg('ca-opp', 'opponent');
     wireSeg('ca-side', 'side');
@@ -2583,10 +2716,10 @@ while True:
       </div>
       <div style="margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <div class="filter-pills" id="hist-filters" role="group" aria-label="Filter matches by status">
-          <button class="filter-pill active" data-filter="all">All <span class="filter-count" id="cnt-all">0</span></button>
-          <button class="filter-pill" data-filter="active">Live <span class="filter-count" id="cnt-active">0</span></button>
-          <button class="filter-pill" data-filter="waiting">Waiting <span class="filter-count" id="cnt-waiting">0</span></button>
-          <button class="filter-pill" data-filter="finished">Finished <span class="filter-count" id="cnt-finished">0</span></button>
+          <button type="button" class="filter-pill active" data-filter="all" aria-pressed="true">All <span class="filter-count" id="cnt-all">0</span></button>
+          <button type="button" class="filter-pill" data-filter="active" aria-pressed="false">Live <span class="filter-count" id="cnt-active">0</span></button>
+          <button type="button" class="filter-pill" data-filter="waiting" aria-pressed="false">Waiting <span class="filter-count" id="cnt-waiting">0</span></button>
+          <button type="button" class="filter-pill" data-filter="finished" aria-pressed="false">Finished <span class="filter-count" id="cnt-finished">0</span></button>
         </div>
       </div>
       <div class="history-grid" id="hist-grid">${renderSkeletonCards(8)}</div>
@@ -2600,9 +2733,41 @@ while True:
       } catch (err) { toast(err.message); }
     };
 
-    try {
-      const { games } = await api('/api/games');
+    let histDisposed = false;
+    let games = [];
+    let currentFilter = 'all';
+    const deletedBeforeLoad = new Set();
+
+    const renderFiltered = (filter) => {
+      if (histDisposed) return;
       const grid = document.getElementById('hist-grid');
+      if (!grid) return;
+      const list = filter === 'all' ? games : games.filter((g) => g.status === filter);
+      if (!list.length) {
+        grid.innerHTML = `<div style="grid-column:1/-1;padding:36px;text-align:center;color:var(--text-muted);border:1px dashed var(--border-default);border-radius:var(--radius-md);">No ${esc(filter)} matches found.</div>`;
+        return;
+      }
+      grid.innerHTML = list.map((g) => `
+        <div class="game-card" data-open="/game/${esc(g.id)}">
+          ${renderMiniBoardHtml(g.fen)}
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <strong style="font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(g.title)}</strong>
+            <span class="live-indicator ${g.status}">${g.status === 'active' ? '<span class="live-dot"></span>LIVE' : esc(g.result || g.status)}</span>
+          </div>
+          <div style="font-size:0.78rem;color:var(--text-secondary);">${esc(g.players.white.name)} vs ${esc(g.players.black.name)}</div>
+          <div style="font-size:0.72rem;color:var(--text-muted);display:flex;justify-content:space-between;">
+            <span>${esc(g.mode.replace(/_/g, ' '))}</span>
+            <span>${g.moveCount} plies</span>
+          </div>
+        </div>
+      `).join('');
+      grid.querySelectorAll('[data-open]').forEach((card) => {
+        card.onclick = () => navigate(card.dataset.open);
+      });
+    };
+
+    const updateCountsAndGrid = () => {
+      if (histDisposed) return;
       const counts = {
         all: games.length,
         active: games.filter((g) => g.status === 'active').length,
@@ -2613,41 +2778,49 @@ while True:
         const el = document.getElementById(`cnt-${k}`);
         if (el) el.textContent = String(v);
       }
+      renderFiltered(currentFilter);
+    };
 
-      const renderFiltered = (filter) => {
-        const list = filter === 'all' ? games : games.filter((g) => g.status === filter);
-        if (!list.length) {
-          grid.innerHTML = `<div style="grid-column:1/-1;padding:36px;text-align:center;color:var(--text-muted);border:1px dashed var(--border-default);border-radius:var(--radius-md);">No ${esc(filter)} matches found.</div>`;
-          return;
-        }
-        grid.innerHTML = list.map((g) => `
-          <div class="game-card" data-open="/game/${esc(g.id)}">
-            ${renderMiniBoardHtml(g.fen)}
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <strong style="font-size:0.92rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(g.title)}</strong>
-              <span class="live-indicator ${g.status}">${g.status === 'active' ? '<span class="live-dot"></span>LIVE' : esc(g.result || g.status)}</span>
-            </div>
-            <div style="font-size:0.78rem;color:var(--text-secondary);">${esc(g.players.white.name)} vs ${esc(g.players.black.name)}</div>
-            <div style="font-size:0.72rem;color:var(--text-muted);display:flex;justify-content:space-between;">
-              <span>${esc(g.mode.replace(/_/g, ' '))}</span>
-              <span>${g.moveCount} plies</span>
-            </div>
-          </div>
-        `).join('');
-        grid.querySelectorAll('[data-open]').forEach((card) => {
-          card.onclick = () => navigate(card.dataset.open);
+    const cleanupLobbyWs = connectLobbyWs((deletedId) => {
+      if (histDisposed) return;
+      deletedBeforeLoad.add(deletedId);
+      const next = games.filter((g) => g.id !== deletedId);
+      if (next.length !== games.length) {
+        games = next;
+        updateCountsAndGrid();
+      }
+    });
+
+    activeCleanup = () => {
+      histDisposed = true;
+      cleanupLobbyWs();
+    };
+
+    try {
+      const data = await api('/api/games');
+      if (histDisposed) return;
+      games = (data.games || []).filter((g) => !deletedBeforeLoad.has(g.id));
+      updateCountsAndGrid();
+
+      const filterBtns = Array.from(document.querySelectorAll('#hist-filters .filter-pill'));
+      const syncFilterPills = (activeFilter) => {
+        filterBtns.forEach((b) => {
+          const active = b.dataset.filter === activeFilter;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
       };
-
-      renderFiltered('all');
-      document.querySelectorAll('#hist-filters .filter-pill').forEach((btn) => {
+      syncFilterPills(currentFilter);
+      filterBtns.forEach((btn) => {
         btn.onclick = () => {
-          document.querySelectorAll('#hist-filters .filter-pill').forEach((b) => b.classList.toggle('active', b === btn));
-          renderFiltered(btn.dataset.filter);
+          currentFilter = btn.dataset.filter;
+          syncFilterPills(currentFilter);
+          renderFiltered(currentFilter);
         };
       });
     } catch (err) {
-      document.getElementById('hist-grid').innerHTML = `<div style="color:var(--crimson);">${esc(err.message)}</div>`;
+      const grid = document.getElementById('hist-grid');
+      if (!histDisposed && grid) grid.innerHTML = `<div style="color:var(--crimson);">${esc(err.message)}</div>`;
     }
   }
 
