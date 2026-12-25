@@ -125,8 +125,8 @@ async function runTests() {
   try {
     proc = await startServer(tmpDir);
 
-    // 2. Security headers, HSTS, scoped CORS & strict CSP
-    await step('Security headers, HSTS, scoped CORS, strict CSP, and hidden x-powered-by', async () => {
+    // 2. Security headers, HSTS, scoped CORS, strict CSP, and baseline HTML a11y hooks (#11)
+    await step('Security headers, HSTS, scoped CORS, strict CSP, hidden x-powered-by, and HTML a11y hooks', async () => {
       const root = await req('GET', '/');
       assert.strictEqual(root.status, 200);
       assert.strictEqual(root.headers['x-powered-by'], undefined);
@@ -135,6 +135,9 @@ async function runTests() {
       assert.strictEqual(root.headers['referrer-policy'], 'no-referrer');
       assert.strictEqual(root.headers['strict-transport-security'], undefined);
       assert.strictEqual(root.headers['access-control-allow-origin'], undefined);
+      assert.ok(/<a[^>]+href="#app"[^>]+class="skip-link"[^>]*>Skip to main content<\/a>/.test(root.text), 'Missing skip-to-content link targeting #app');
+      assert.ok(/<main[^>]+id="app"[^>]+tabindex="-1"/.test(root.text), '#app must accept programmatic focus for skip link');
+      assert.ok(/id="toasts"[^>]+role="status"[^>]+aria-live="polite"/.test(root.text), '#toasts must have role="status" and aria-live="polite"');
 
       const cspMap = new Map(
         root.headers['content-security-policy']
