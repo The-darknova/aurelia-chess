@@ -128,6 +128,22 @@ function makeToken() {
   return 'aur_' + crypto.randomBytes(12).toString('hex');
 }
 
+function computeClockDeadlineMs(game) {
+  if (!game || game.status !== 'active') return null;
+  const tc = game.timeControl;
+  if (!tc || !(tc.initialMs > 0)) return null;
+  const historyLen = Array.isArray(game.moveHistory)
+    ? game.moveHistory.length
+    : (Number(game.moveCount) || 0);
+  if (historyLen <= 0) return null;
+  const clocks = game.clocks;
+  if (!clocks || typeof clocks.lastTickAt !== 'number' || !Number.isFinite(clocks.lastTickAt)) return null;
+  const activeSide = game.turn === 'w' ? 'white' : 'black';
+  const remaining = Number(clocks[activeSide]);
+  if (!Number.isFinite(remaining)) return null;
+  return Math.ceil(clocks.lastTickAt + Math.max(0, remaining));
+}
+
 function buildSeedShowcaseGame() {
   const movesData = [
     { san: 'e4', thought: 'Opens immediately in the center, releasing queen and bishop.' },
@@ -276,7 +292,8 @@ class Store {
         unlisted INTEGER NOT NULL DEFAULT 0,
         initial_fen TEXT,
         elo_recorded INTEGER NOT NULL DEFAULT 0,
-        unrated INTEGER NOT NULL DEFAULT 0
+        unrated INTEGER NOT NULL DEFAULT 0,
+        clock_deadline_ms INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS moves (
@@ -322,6 +339,47 @@ class Store {
     if (!cols.has('unrated')) {
       this.db.exec('ALTER TABLE games ADD COLUMN unrated INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('clock_deadline_ms')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN clock_deadline_ms INTEGER');
+      // Backfill deadline for existing active timed games using the shared helper
+      const rows = this.db.prepare(`
+        SELECT id, status, turn, move_count, time_control_json, clocks_json
+        FROM games
+        WHERE status = 'active'
+          AND move_count > 0
+          AND json_extract(time_control_json, '$.initialMs') > 0
+          AND json_extract(clocks_json, '$.lastTickAt') IS NOT NULL
+      `).all();
+      const updateDeadline = this.db.prepare('UPDATE games SET clock_deadline_ms = ? WHERE id = ?');
+      this.db.exec('BEGIN');
+      try {
+        for (const row of rows) {
+          let timeControl = null;
+          let clocks = null;
+          try { timeControl = JSON.parse(row.time_control_json); } catch (_) {}
+          try { clocks = JSON.parse(row.clocks_json); } catch (_) {}
+          const deadline = computeClockDeadlineMs({
+            status: row.status,
+            turn: row.turn,
+            moveCount: row.move_count,
+            timeControl,
+            clocks,
+          });
+          if (deadline !== null) {
+            updateDeadline.run(deadline, row.id);
+          }
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+
+    // Create partial deadline index only after ensuring clock_deadline_ms exists
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_games_clock_deadline ON games (clock_deadline_ms) WHERE status = 'active' AND clock_deadline_ms IS NOT NULL;"
+    );
   }
 
   _prepareStatements() {
@@ -333,13 +391,13 @@ class Store {
           fen, pgn, turn, engine_level, move_count, last_san,
           time_control_json, players_json, clocks_json, draw_offer,
           created_at, updated_at, updated_at_ms, creator_token, unlisted,
-          initial_fen, elo_recorded, unrated
+          initial_fen, elo_recorded, unrated, clock_deadline_ms
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
-          ?, ?, ?
+          ?, ?, ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -364,11 +422,12 @@ class Store {
           unlisted = excluded.unlisted,
           initial_fen = COALESCE(excluded.initial_fen, games.initial_fen),
           elo_recorded = MAX(games.elo_recorded, excluded.elo_recorded),
-          unrated = MAX(games.unrated, excluded.unrated)
+          unrated = MAX(games.unrated, excluded.unrated),
+          clock_deadline_ms = excluded.clock_deadline_ms
       `),
       markEloRecorded: this.db.prepare('UPDATE games SET elo_recorded = 1 WHERE id = ? AND elo_recorded = 0'),
-      listActiveTimedGameIds: this.db.prepare(
-        "SELECT id FROM games WHERE status = 'active' AND move_count > 0 AND json_extract(time_control_json, '$.initialMs') > 0"
+      listExpiredTimedGameIds: this.db.prepare(
+        "SELECT id FROM games INDEXED BY idx_games_clock_deadline WHERE status = 'active' AND clock_deadline_ms IS NOT NULL AND clock_deadline_ms <= ?"
       ),
       getGame: this.db.prepare('SELECT * FROM games WHERE id = ?'),
       listGames: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'),
@@ -495,6 +554,11 @@ class Store {
     const lastSan = lastMove ? lastMove.san : (game.lastSan || null);
     const updatedAtMs = game.updatedAtMs || Date.parse(game.updatedAt) || Date.now();
     game.updatedAtMs = updatedAtMs;
+    const clockDeadlineMs = computeClockDeadlineMs({
+      ...game,
+      moveCount,
+    });
+    game.clockDeadlineMs = clockDeadlineMs;
 
     this.stmts.upsertGame.run(
       game.id,
@@ -521,7 +585,8 @@ class Store {
       game.unlisted ? 1 : 0,
       game.initialFen || game.startFen || null,
       game.eloRecorded ? 1 : 0,
-      game.unrated ? 1 : 0
+      game.unrated ? 1 : 0,
+      clockDeadlineMs
     );
   }
 
@@ -553,6 +618,7 @@ class Store {
       startFen: row.initial_fen || STANDARD_START_FEN,
       eloRecorded: Boolean(row.elo_recorded),
       unrated: Boolean(row.unrated || (row.initial_fen && row.initial_fen !== STANDARD_START_FEN)),
+      clockDeadlineMs: row.clock_deadline_ms ?? null,
     };
     if (moveHistory !== null) {
       game.moveHistory = moveHistory;
@@ -721,8 +787,8 @@ class Store {
     return row ? Number(row.cnt) : 0;
   }
 
-  listActiveTimedGameIds() {
-    return this.stmts.listActiveTimedGameIds.all().map((row) => row.id);
+  listExpiredTimedGameIds(now = Date.now()) {
+    return this.stmts.listExpiredTimedGameIds.all(now).map((row) => row.id);
   }
 
   _migrateLegacyEngineLeaderboard() {
@@ -922,6 +988,7 @@ module.exports = {
   Store,
   makeId,
   makeToken,
+  computeClockDeadlineMs,
   DB_PATH,
   STANDARD_START_FEN,
   DEFAULT_START_FEN,

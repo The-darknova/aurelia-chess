@@ -840,8 +840,9 @@ async function runTests() {
 
       await stopServer(proc.child);
       const db = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
-      const expiredClocks = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
-      db.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredClocks, gPost.id);
+      const postTick = Date.now() - 2000;
+      const expiredClocks = JSON.stringify({ white: 200, black: 60000, lastTickAt: postTick });
+      db.prepare('UPDATE games SET clocks_json = ?, clock_deadline_ms = ? WHERE id = ?').run(expiredClocks, postTick + 200, gPost.id);
       db.close();
 
       proc = await startServer(tmpDir);
@@ -860,8 +861,9 @@ async function runTests() {
       // Expired-clock takeback must return 400 and flag the game instead of erasing timeout
       await stopServer(proc.child);
       const dbTb = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
-      const expiredTb = JSON.stringify({ white: 100, black: 60000, lastTickAt: Date.now() - 2000 });
-      dbTb.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredTb, gTbExp.id);
+      const tbTick = Date.now() - 2000;
+      const expiredTb = JSON.stringify({ white: 100, black: 60000, lastTickAt: tbTick });
+      dbTb.prepare('UPDATE games SET clocks_json = ?, clock_deadline_ms = ? WHERE id = ?').run(expiredTb, tbTick + 100, gTbExp.id);
       dbTb.close();
 
       proc = await startServer(tmpDir);
@@ -877,8 +879,9 @@ async function runTests() {
       // Active timeout sweeper flags expired game even with zero incoming moves
       await stopServer(proc.child);
       const db2 = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
-      const expiredSweep = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
-      db2.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredSweep, gSweep.id);
+      const sweepTick = Date.now() - 2000;
+      const expiredSweep = JSON.stringify({ white: 200, black: 60000, lastTickAt: sweepTick });
+      db2.prepare('UPDATE games SET clocks_json = ?, clock_deadline_ms = ? WHERE id = ?').run(expiredSweep, sweepTick + 200, gSweep.id);
       db2.close();
 
       proc = await startServer(tmpDir);
@@ -1294,6 +1297,408 @@ async function runTests() {
       assert.ok(boardJs.includes("e.key === 'Tab'"), 'board.js askPromotion must trap Tab');
       assert.ok(boardJs.includes('_activePromoCancel'), 'board.js must track active promo dialog cleanup');
       assert.ok(boardJs.includes('e.preventDefault();\n            this.attemptMove(this.selectedSq, sq);'), 'board.js click-to-move must prevent pointerdown focus shift from stealing promotion focus');
+    });
+
+    // 20. Issue #23: Expired-clock resign/draw guards and lobby:update broadcasts
+    await step('Expired-clock resign/draw timeout guards and lobby:update broadcasts (#23)', async () => {
+      // Restart with generous limits so earlier suites do not exhaust RL_CREATE/RL_MUTATE
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+
+      const gResignExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'ResignExpW',
+        blackName: 'ResignExpB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gResignExp.id}/move`, { move: 'e4' }, { 'x-seat-token': gResignExp.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gResignExp.id}/move`, { move: 'e5' }, { 'x-seat-token': gResignExp.blackToken })).status, 200);
+
+      const gDrawExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'DrawExpW',
+        blackName: 'DrawExpB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gDrawExp.id}/move`, { move: 'd4' }, { 'x-seat-token': gDrawExp.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gDrawExp.id}/move`, { move: 'd5' }, { 'x-seat-token': gDrawExp.blackToken })).status, 200);
+      // Black offers a draw while clocks are still alive
+      assert.strictEqual((await req('POST', `/api/games/${gDrawExp.id}/draw`, { action: 'offer' }, { 'x-seat-token': gDrawExp.blackToken })).status, 200);
+
+      // Expire White clocks in SQLite directly (simulating the 1s pre-sweep window)
+      await stopServer(proc.child);
+      const dbExp = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const pastTick = Date.now() - 2000;
+      const expiredClk = JSON.stringify({ white: 100, black: 60000, lastTickAt: pastTick });
+      // Set clock_deadline_ms slightly ahead so timeoutSweepInterval does not beat our immediate request
+      dbExp.prepare('UPDATE games SET clocks_json = ?, clock_deadline_ms = ? WHERE id IN (?, ?)').run(expiredClk, Date.now() + 60000, gResignExp.id, gDrawExp.id);
+      dbExp.close();
+
+      proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+
+      const resignExp = await req('POST', `/api/games/${gResignExp.id}/resign`, {}, { 'x-seat-token': gResignExp.whiteToken });
+      assert.strictEqual(resignExp.status, 400);
+      assert.strictEqual(resignExp.data.endReason, 'timeout');
+      assert.strictEqual(resignExp.data.result, '0-1');
+      assert.strictEqual(resignExp.data.game.status, 'finished');
+      assert.strictEqual(resignExp.data.game.endReason, 'timeout');
+      assert.strictEqual(resignExp.data.game.winner, 'black');
+      assert.strictEqual(resignExp.data.game.clocks.white, 0);
+
+      const drawExp = await req('POST', `/api/games/${gDrawExp.id}/draw`, { action: 'accept' }, { 'x-seat-token': gDrawExp.whiteToken });
+      assert.strictEqual(drawExp.status, 400);
+      assert.strictEqual(drawExp.data.endReason, 'timeout');
+      assert.strictEqual(drawExp.data.result, '0-1');
+      assert.strictEqual(drawExp.data.game.status, 'finished');
+      assert.strictEqual(drawExp.data.game.endReason, 'timeout');
+      assert.strictEqual(drawExp.data.game.winner, 'black');
+      assert.strictEqual(drawExp.data.game.clocks.white, 0);
+
+      // Verify lobby:update broadcasts for public resign and draw agreement, and silence for unlisted
+      const lobbyWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const lobbyEvents = [];
+      lobbyWs.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      await new Promise((resolve, reject) => { lobbyWs.once('open', resolve); lobbyWs.once('error', reject); });
+
+      try {
+        const pubResign = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'PubResW', blackName: 'PubResB' })).data;
+        const pubDraw = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'PubDrwW', blackName: 'PubDrwB' })).data;
+        const unlResign = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'UnlResW', blackName: 'UnlResB', unlisted: true })).data;
+        const unlDraw = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'UnlDrwW', blackName: 'UnlDrwB', unlisted: true })).data;
+
+        assert.strictEqual((await req('POST', `/api/games/${pubResign.id}/resign`, {}, { 'x-seat-token': pubResign.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${pubDraw.id}/draw`, { action: 'offer' }, { 'x-seat-token': pubDraw.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${pubDraw.id}/draw`, { action: 'accept' }, { 'x-seat-token': pubDraw.blackToken })).status, 200);
+
+        assert.strictEqual((await req('POST', `/api/games/${unlResign.id}/resign`, {}, { 'x-seat-token': unlResign.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${unlDraw.id}/draw`, { action: 'offer' }, { 'x-seat-token': unlDraw.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${unlDraw.id}/draw`, { action: 'accept' }, { 'x-seat-token': unlDraw.blackToken })).status, 200);
+
+        await new Promise((r) => setTimeout(r, 150));
+
+        assert.ok(lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === pubResign.id && m.payload?.summary?.endReason === 'resignation' && m.payload?.summary?.status === 'finished'), 'Missing lobby:update for public resignation');
+        assert.ok(lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === pubDraw.id && m.payload?.summary?.endReason === 'draw_agreement' && m.payload?.summary?.status === 'finished'), 'Missing lobby:update for public draw agreement');
+        assert.strictEqual(lobbyEvents.filter((m) => m.gameId === unlResign.id || m.gameId === unlDraw.id).length, 0, 'Unlisted resign/draw must emit zero lobby:update events');
+      } finally {
+        lobbyWs.close();
+      }
+    });
+
+    // 21. Issue #27: DELETE cleanup (SSE/WS/wait), /wait eviction refresh, and indexed clock_deadline_ms sweep
+    await step('DELETE cleanup, /wait eviction/deletion handling, and indexed clock_deadline_ms sweep (#27)', async () => {
+      const openSse = (gameId) => new Promise((resolve, reject) => {
+        const events = [];
+        let ended = false;
+        let buffer = '';
+        const rq = http.request({ host: '127.0.0.1', port: PORT, path: `/api/games/${gameId}/events`, method: 'GET' }, (resp) => {
+          if (resp.statusCode !== 200) {
+            return reject(new Error(`SSE expected 200, got ${resp.statusCode}`));
+          }
+          resp.on('data', (chunk) => {
+            buffer += chunk.toString('utf8');
+            let idx;
+            while ((idx = buffer.indexOf('\n\n')) !== -1) {
+              const block = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 2);
+              const evMatch = block.match(/^event:\s*(.+)$/m);
+              const dataMatch = block.match(/^data:\s*(.+)$/m);
+              if (evMatch && dataMatch) {
+                try { events.push({ event: evMatch[1].trim(), data: JSON.parse(dataMatch[1]) }); } catch (_) {}
+              }
+            }
+          });
+          const endPromise = new Promise((resEnd) => {
+            resp.once('end', () => { ended = true; resEnd(); });
+            resp.once('close', () => { ended = true; resEnd(); });
+          });
+          resolve({ events, isEnded: () => ended, endPromise, close: () => rq.destroy() });
+        });
+        rq.on('error', () => {});
+        rq.end();
+      });
+
+      const lobbyWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const lobbyEvents = [];
+      lobbyWs.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      await new Promise((resolve, reject) => { lobbyWs.once('open', resolve); lobbyWs.once('error', reject); });
+
+      try {
+        // A. Public game DELETE cleanup
+        const pub = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'DelPubW', blackName: 'DelPubB' })).data;
+        const pubWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${pub.id}`);
+        const pubWsEvents = [];
+        pubWs.on('message', (raw) => pubWsEvents.push(JSON.parse(raw.toString())));
+        await new Promise((resolve, reject) => { pubWs.once('open', resolve); pubWs.once('error', reject); });
+        const pubSse = await openSse(pub.id);
+
+        const waitStart = performance.now();
+        const waitPromise = req('POST', `/api/games/${pub.id}/wait`, { forSide: 'black', timeoutMs: 25000 });
+        await new Promise((r) => setTimeout(r, 80));
+
+        const delRes = await req('DELETE', `/api/games/${pub.id}`, null, { 'x-game-token': pub.creatorToken });
+        assert.strictEqual(delRes.status, 200);
+
+        const waitRes = await waitPromise;
+        const waitElapsed = performance.now() - waitStart;
+        assert.ok(waitElapsed < 2000, `Expected /wait to settle immediately on DELETE, took ${Math.round(waitElapsed)}ms`);
+        assert.strictEqual(waitRes.status, 404);
+        assert.strictEqual(waitRes.data.deleted, true);
+
+        await Promise.race([pubSse.endPromise, new Promise((r) => setTimeout(r, 1000))]);
+        assert.strictEqual(pubSse.isEnded(), true, 'SSE stream must close cleanly on DELETE');
+        assert.ok(pubSse.events.some((e) => e.event === 'game:deleted' && e.data?.gameId === pub.id && e.data?.payload?.deleted === true), 'SSE must receive game:deleted');
+
+        await new Promise((r) => setTimeout(r, 100));
+        assert.ok(pubWsEvents.some((m) => m.event === 'game:deleted' && m.gameId === pub.id && m.payload?.deleted === true), 'Subscribed WS must receive game:deleted');
+        assert.ok(lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === pub.id && m.payload?.deleted === true && m.payload?.summary?.status === 'deleted'), 'Lobby WS must receive lobby:update on public game deletion');
+        pubWs.close();
+        pubSse.close();
+
+        // B. Unlisted game DELETE cleanup (zero lobby:update events)
+        const unl = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'DelUnlW', blackName: 'DelUnlB', unlisted: true })).data;
+        const unlWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${unl.id}`);
+        const unlWsEvents = [];
+        unlWs.on('message', (raw) => unlWsEvents.push(JSON.parse(raw.toString())));
+        await new Promise((resolve, reject) => { unlWs.once('open', resolve); unlWs.once('error', reject); });
+        const unlSse = await openSse(unl.id);
+        const unlWait = req('POST', `/api/games/${unl.id}/wait`, { forSide: 'black', timeoutMs: 25000 });
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.strictEqual((await req('DELETE', `/api/games/${unl.id}`, null, { 'x-game-token': unl.creatorToken })).status, 200);
+        const unlWaitRes = await unlWait;
+        assert.strictEqual(unlWaitRes.status, 404);
+        assert.strictEqual(unlWaitRes.data.deleted, true);
+
+        await Promise.race([unlSse.endPromise, new Promise((r) => setTimeout(r, 1000))]);
+        assert.strictEqual(unlSse.isEnded(), true, 'Unlisted SSE stream must close cleanly on DELETE');
+        assert.ok(unlSse.events.some((e) => e.event === 'game:deleted' && e.data?.gameId === unl.id));
+        await new Promise((r) => setTimeout(r, 100));
+        assert.ok(unlWsEvents.some((m) => m.event === 'game:deleted' && m.gameId === unl.id));
+        assert.strictEqual(lobbyEvents.filter((m) => m.gameId === unl.id).length, 0, 'Unlisted DELETE must emit zero lobby:update events');
+        unlWs.close();
+        unlSse.close();
+
+        // C. Repeated SSE + DELETE cycles must not leak sseIpCounts (exceeds default MAX_SSE_PER_IP=10)
+        for (let i = 0; i < 12; i++) {
+          const gTmp = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'SseLeakW', blackName: 'SseLeakB' })).data;
+          const sTmp = await openSse(gTmp.id);
+          assert.strictEqual((await req('DELETE', `/api/games/${gTmp.id}`, null, { 'x-game-token': gTmp.creatorToken })).status, 200);
+          await Promise.race([sTmp.endPromise, new Promise((r) => setTimeout(r, 1000))]);
+          sTmp.close();
+        }
+      } finally {
+        lobbyWs.close();
+      }
+
+      // D. /wait timeout callback re-reads fresh state after LRU cache eviction and handles direct deletion
+      const evictDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-evict-'));
+      await stopServer(proc.child);
+      try {
+        proc = await startServer(evictDir, { RL_CREATE: '1000', RL_READ: '2000', RL_MUTATE: '1000' });
+        const gEvict = (await req('POST', '/api/games', {
+          mode: 'agent_vs_agent',
+          title: 'Initial Cached Title',
+          whiteName: 'EvW',
+          blackName: 'EvB',
+        })).data;
+        const gDelDirect = (await req('POST', '/api/games', {
+          mode: 'agent_vs_agent',
+          title: 'Direct Delete Target',
+          whiteName: 'DdW',
+          blackName: 'DdB',
+        })).data;
+
+        // Start /wait timers (timeoutMs=1500) before evicting & mutating in SQLite
+        const evictWait = req('POST', `/api/games/${gEvict.id}/wait`, { forSide: 'black', timeoutMs: 1500 });
+        const directDelWait = req('POST', `/api/games/${gDelDirect.id}/wait`, { forSide: 'black', timeoutMs: 1500 });
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Seed 265 dummy games in SQLite and fetch them via API to evict gEvict/gDelDirect from CACHE_MAX=256
+        const dbEv = new DatabaseSync(path.join(evictDir, 'aurelia.db'));
+        const dummyIds = [];
+        const tmpl = dbEv.prepare('SELECT * FROM games WHERE id = ?').get(gEvict.id);
+        const insDummy = dbEv.prepare(`
+          INSERT INTO games (
+            id, title, mode, status, result, end_reason, winner,
+            fen, pgn, turn, engine_level, move_count, last_san,
+            time_control_json, players_json, clocks_json, draw_offer,
+            created_at, updated_at, updated_at_ms, creator_token, unlisted,
+            initial_fen, elo_recorded, unrated, clock_deadline_ms
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        dbEv.exec('BEGIN');
+        for (let i = 0; i < 265; i++) {
+          const did = `evict_pad_${i}`;
+          dummyIds.push(did);
+          insDummy.run(
+            did, did, tmpl.mode, tmpl.status, tmpl.result, tmpl.end_reason, tmpl.winner,
+            tmpl.fen, tmpl.pgn, tmpl.turn, tmpl.engine_level, tmpl.move_count, tmpl.last_san,
+            tmpl.time_control_json, tmpl.players_json, tmpl.clocks_json, tmpl.draw_offer,
+            tmpl.created_at, tmpl.updated_at, tmpl.updated_at_ms, tmpl.creator_token, 1,
+            tmpl.initial_fen, 0, 0, null
+          );
+        }
+        // Mutate gEvict and delete gDelDirect in SQLite while waiters are sleeping
+        dbEv.prepare('UPDATE games SET title = ? WHERE id = ?').run('Fresh Post-Eviction Title', gEvict.id);
+        dbEv.prepare('DELETE FROM games WHERE id = ?').run(gDelDirect.id);
+        dbEv.exec('COMMIT');
+        dbEv.close();
+
+        // Read all 265 dummy rows in batches so CACHE_MAX=256 fully evicts gEvict and gDelDirect
+        for (let i = 0; i < dummyIds.length; i += 25) {
+          await Promise.all(dummyIds.slice(i, i + 25).map((id) => req('GET', `/api/games/${id}/state`)));
+        }
+
+        const [evictRes, ddRes] = await Promise.all([evictWait, directDelWait]);
+        assert.strictEqual(evictRes.status, 200);
+        assert.strictEqual(evictRes.data.timedOut, true);
+        assert.strictEqual(evictRes.data.title, 'Fresh Post-Eviction Title', '/wait timeout must re-read fresh state after LRU eviction');
+
+        assert.strictEqual(ddRes.status, 404);
+        assert.strictEqual(ddRes.data.deleted, true, '/wait timeout must return 404 deleted when row disappeared');
+      } finally {
+        await stopServer(proc.child);
+        fs.rmSync(evictDir, { recursive: true, force: true });
+        proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+      }
+
+      // E. clock_deadline_ms lifecycle, partial index EXPLAIN QUERY PLAN, and legacy backfill migration
+      const gClk = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'IdxW',
+        blackName: 'IdxB',
+        timeControl: 'bullet',
+      })).data;
+      const gUnlim = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'UnlimW',
+        blackName: 'UnlimB',
+        timeControl: 'unlimited',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gUnlim.id}/move`, { move: 'e4' }, { 'x-seat-token': gUnlim.whiteToken })).status, 200);
+
+      const dbIdx = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      try {
+        // Move 0 timed game and unlimited game must have NULL clock_deadline_ms
+        assert.strictEqual(dbIdx.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(gClk.id).clock_deadline_ms, null);
+        assert.strictEqual(dbIdx.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(gUnlim.id).clock_deadline_ms, null);
+
+        // Move 1 on timed game sets clock_deadline_ms = lastTickAt + black remaining
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/move`, { move: 'e4' }, { 'x-seat-token': gClk.whiteToken })).status, 200);
+        const row1 = dbIdx.prepare('SELECT clocks_json, clock_deadline_ms FROM games WHERE id = ?').get(gClk.id);
+        const clk1 = JSON.parse(row1.clocks_json);
+        assert.strictEqual(row1.clock_deadline_ms, clk1.lastTickAt + clk1.black);
+
+        // Move 2 updates clock_deadline_ms = lastTickAt + white remaining
+        await new Promise((r) => setTimeout(r, 30));
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/move`, { move: 'e5' }, { 'x-seat-token': gClk.blackToken })).status, 200);
+        const row2 = dbIdx.prepare('SELECT clocks_json, clock_deadline_ms FROM games WHERE id = ?').get(gClk.id);
+        const clk2 = JSON.parse(row2.clocks_json);
+        assert.strictEqual(row2.clock_deadline_ms, clk2.lastTickAt + clk2.white);
+        assert.ok(row2.clock_deadline_ms !== row1.clock_deadline_ms);
+
+        // Takeback to move 0 clears clock_deadline_ms back to NULL
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/takeback`, {}, { 'x-seat-token': gClk.blackToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/takeback`, {}, { 'x-seat-token': gClk.whiteToken })).status, 200);
+        assert.strictEqual(dbIdx.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(gClk.id).clock_deadline_ms, null);
+
+        // Move again then resign -> clock_deadline_ms cleared to NULL
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/move`, { move: 'd4' }, { 'x-seat-token': gClk.whiteToken })).status, 200);
+        assert.ok(dbIdx.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(gClk.id).clock_deadline_ms > 0);
+        assert.strictEqual((await req('POST', `/api/games/${gClk.id}/resign`, {}, { 'x-seat-token': gClk.whiteToken })).status, 200);
+        assert.strictEqual(dbIdx.prepare('SELECT clock_deadline_ms FROM games WHERE id = ?').get(gClk.id).clock_deadline_ms, null);
+
+        // EXPLAIN QUERY PLAN must use idx_games_clock_deadline partial index (same SQL as Store.stmts.listExpiredTimedGameIds)
+        const plan = dbIdx.prepare(
+          "EXPLAIN QUERY PLAN SELECT id FROM games INDEXED BY idx_games_clock_deadline WHERE status = 'active' AND clock_deadline_ms IS NOT NULL AND clock_deadline_ms <= ?"
+        ).all(Date.now());
+        console.log(`        EXPLAIN QUERY PLAN: ${JSON.stringify(plan)}`);
+        assert.ok(
+          plan.some((p) => String(p.detail || '').includes('idx_games_clock_deadline')),
+          `Expected query plan to use idx_games_clock_deadline, got: ${JSON.stringify(plan)}`
+        );
+      } finally {
+        dbIdx.close();
+      }
+
+      // Legacy DB migration backfill without clock_deadline_ms column
+      const backfillDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-backfill-'));
+      try {
+        const legacyTick = Date.now() - 500;
+        const legacyDb = new DatabaseSync(path.join(backfillDir, 'aurelia.db'));
+        legacyDb.exec(`
+          CREATE TABLE games (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result TEXT,
+            end_reason TEXT,
+            winner TEXT,
+            fen TEXT NOT NULL,
+            pgn TEXT NOT NULL,
+            turn TEXT NOT NULL,
+            engine_level TEXT NOT NULL,
+            move_count INTEGER NOT NULL DEFAULT 0,
+            last_san TEXT,
+            time_control_json TEXT NOT NULL,
+            players_json TEXT NOT NULL,
+            clocks_json TEXT NOT NULL,
+            draw_offer TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            creator_token TEXT,
+            unlisted INTEGER NOT NULL DEFAULT 0,
+            initial_fen TEXT,
+            elo_recorded INTEGER NOT NULL DEFAULT 0,
+            unrated INTEGER NOT NULL DEFAULT 0
+          );
+          CREATE TABLE moves (game_id TEXT NOT NULL, ply INTEGER NOT NULL, data_json TEXT NOT NULL, PRIMARY KEY (game_id, ply));
+          CREATE TABLE leaderboard (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, model TEXT NOT NULL, elo INTEGER NOT NULL, wins INTEGER NOT NULL, draws INTEGER NOT NULL, losses INTEGER NOT NULL, total_think_ms INTEGER NOT NULL, moves INTEGER NOT NULL, color TEXT NOT NULL);
+        `);
+        const ins = legacyDb.prepare(`
+          INSERT INTO games VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        const players = JSON.stringify({ white: { name: 'W', type: 'agent' }, black: { name: 'B', type: 'agent' } });
+        const tcTimed = JSON.stringify({ initialMs: 60000, incrementMs: 1000, label: 'Bullet 1+1' });
+        const tcUnlim = JSON.stringify({ initialMs: 0, incrementMs: 0, label: 'Unlimited' });
+        const fen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+        const nowIso = new Date().toISOString();
+        const nowMs = Date.now();
+        // Active timed game with move_count=1 and Black to move
+        ins.run('leg_active', 'Legacy Active', 'agent_vs_agent', 'active', null, null, null, fen, '', 'b', 'club', 1, 'e4', tcTimed, players, JSON.stringify({ white: 59000, black: 42000, lastTickAt: legacyTick }), null, nowIso, nowIso, nowMs, null, 0, null, 0, 0);
+        // Active timed game with move_count=0 (must remain NULL)
+        ins.run('leg_move0', 'Legacy Move 0', 'agent_vs_agent', 'active', null, null, null, fen, '', 'w', 'club', 0, null, tcTimed, players, JSON.stringify({ white: 60000, black: 60000, lastTickAt: null }), null, nowIso, nowIso, nowMs, null, 0, null, 0, 0);
+        // Active unlimited game (must remain NULL)
+        ins.run('leg_unlim', 'Legacy Unlim', 'agent_vs_agent', 'active', null, null, null, fen, '', 'b', 'club', 1, 'e4', tcUnlim, players, JSON.stringify({ white: 0, black: 0, lastTickAt: null }), null, nowIso, nowIso, nowMs, null, 0, null, 0, 0);
+        // Finished timed game (must remain NULL)
+        ins.run('leg_fin', 'Legacy Fin', 'agent_vs_agent', 'finished', '1-0', 'resignation', 'white', fen, '', 'b', 'club', 1, 'e4', tcTimed, players, JSON.stringify({ white: 59000, black: 42000, lastTickAt: legacyTick }), null, nowIso, nowIso, nowMs, null, 0, null, 0, 0);
+        legacyDb.close();
+
+        const migOut = execFileSync(process.execPath, ['-e', `
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const rows = s.db.prepare('SELECT id, clock_deadline_ms FROM games ORDER BY id').all();
+          const expired = s.listExpiredTimedGameIds(${legacyTick + 42000});
+          const notYet = s.listExpiredTimedGameIds(${legacyTick + 41999});
+          const plan = s.db.prepare("EXPLAIN QUERY PLAN SELECT id FROM games INDEXED BY idx_games_clock_deadline WHERE status = 'active' AND clock_deadline_ms IS NOT NULL AND clock_deadline_ms <= ?").all(${legacyTick + 42000});
+          s.close();
+          console.log(JSON.stringify({ rows, expired, notYet, plan }));
+        `], { env: { ...process.env, AURELIA_DATA_DIR: backfillDir }, encoding: 'utf8' });
+
+        const parsed = JSON.parse(migOut.trim().split('\n').pop());
+        const byId = Object.fromEntries(parsed.rows.map((r) => [r.id, r.clock_deadline_ms]));
+        assert.strictEqual(byId.leg_active, legacyTick + 42000);
+        assert.strictEqual(byId.leg_move0, null);
+        assert.strictEqual(byId.leg_unlim, null);
+        assert.strictEqual(byId.leg_fin, null);
+        assert.deepStrictEqual(parsed.expired, ['leg_active']);
+        assert.deepStrictEqual(parsed.notYet, []);
+        assert.ok(parsed.plan.some((p) => String(p.detail || '').includes('idx_games_clock_deadline')));
+      } finally {
+        fs.rmSync(backfillDir, { recursive: true, force: true });
+      }
     });
 
     const elapsed = Math.round(performance.now() - t0);

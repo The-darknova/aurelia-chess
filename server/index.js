@@ -438,6 +438,7 @@ function seedFenMeta(fen, chess, evalOverride) {
 // Track active engine timers & SSE/WS subscribers & long-poll waiters
 const engineTimers = new Map();
 const sseClients = new Map(); // gameId -> Set(res)
+const sseCleanupFns = new WeakMap(); // res -> idempotent cleanup fn
 const turnWaiters = new Map(); // gameId -> Set({ forSide, resolve, timer })
 
 const TIME_CONTROLS = {
@@ -645,6 +646,7 @@ function broadcast(gameId, event, payload) {
   const set = sseClients.get(gameId);
   if (set) {
     for (const res of set) {
+      if (res.writableEnded || res.destroyed) continue;
       try {
         res.write(`event: ${event}\ndata: ${msg}\n\n`);
       } catch (_) {}
@@ -662,6 +664,9 @@ function notifyWaiters(game) {
       set.delete(waiter);
       waiter.resolve(buildCompactState(game));
     }
+  }
+  if (set.size === 0 && turnWaiters.get(game.id) === set) {
+    turnWaiters.delete(game.id);
   }
 }
 
@@ -1132,10 +1137,11 @@ app.get('/api/games/:id/state', rlRead, (req, res) => {
 });
 
 app.delete('/api/games/:id', rlMutate, (req, res) => {
-  if (req.params.id === 'opera1858') {
+  const gameId = req.params.id;
+  if (gameId === 'opera1858') {
     return res.status(403).json({ error: 'Showcase game cannot be deleted' });
   }
-  const game = store.getGame(req.params.id);
+  const game = store.getGame(gameId);
   if (!game) return res.status(404).json({ error: 'Game not found' });
 
   const token = extractToken(req);
@@ -1146,10 +1152,49 @@ app.delete('/api/games/:id', rlMutate, (req, res) => {
     }
   }
 
-  clearEngineTimer(req.params.id);
-  responseCache.delete(`pub:${req.params.id}`);
-  responseCache.delete(`state:${req.params.id}`);
-  store.deleteGame(req.params.id);
+  const wasUnlisted = Boolean(game.unlisted);
+  const deletedSummary = { ...summarizeGame(game), status: 'deleted', deleted: true };
+
+  clearEngineTimer(gameId);
+  responseCache.delete(`pub:${gameId}`);
+  responseCache.delete(`state:${gameId}`);
+  store.deleteGame(gameId);
+
+  // Notify subscribed WS and SSE clients before closing SSE streams
+  broadcast(gameId, 'game:deleted', { id: gameId, deleted: true });
+
+  // Cleanly end active SSE streams and remove the map entry
+  const sseSet = sseClients.get(gameId);
+  if (sseSet) {
+    sseClients.delete(gameId);
+    for (const sseRes of Array.from(sseSet)) {
+      try { sseRes.end(); } catch (_) {}
+      const cleanup = sseCleanupFns.get(sseRes);
+      if (cleanup) cleanup();
+    }
+  }
+
+  // Detach subscribed WS clients from the deleted game
+  for (const client of wss.clients) {
+    if (client._gameId === gameId) {
+      client._gameId = null;
+    }
+  }
+
+  // Settle and clear pending /wait waiters immediately
+  const waiterSet = turnWaiters.get(gameId);
+  if (waiterSet) {
+    turnWaiters.delete(gameId);
+    for (const waiter of Array.from(waiterSet)) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ error: 'Game not found', id: gameId, deleted: true }, 404);
+    }
+  }
+
+  if (!wasUnlisted && hasSubscribers(gameId, 'lobby:update')) {
+    broadcast(gameId, 'lobby:update', { id: gameId, deleted: true, summary: deletedSummary });
+  }
+
   res.json({ deleted: true });
 });
 
@@ -1230,7 +1275,8 @@ app.post('/api/games/:id/move', rlMove, (req, res) => {
 });
 
 app.post('/api/games/:id/wait', rlRead, (req, res) => {
-  const game = store.getGame(req.params.id);
+  const gameId = req.params.id;
+  const game = store.getGame(gameId);
   if (!game) return res.status(404).json({ error: 'Game not found' });
 
   const body = req.body || {};
@@ -1248,15 +1294,17 @@ app.post('/api/games/:id/wait', rlRead, (req, res) => {
   }
   bumpIpCount(waitIpCounts, ip, 1);
 
-  if (!turnWaiters.has(game.id)) turnWaiters.set(game.id, new Set());
-  const set = turnWaiters.get(game.id);
+  if (!turnWaiters.has(gameId)) turnWaiters.set(gameId, new Set());
+  const set = turnWaiters.get(gameId);
 
   let settled = false;
-  const finish = (payload) => {
+  const finish = (payload, statusCode = 200) => {
     if (settled) return;
     settled = true;
     bumpIpCount(waitIpCounts, ip, -1);
-    res.json(payload);
+    if (!res.headersSent && !res.writableEnded) {
+      res.status(statusCode).json(payload);
+    }
   };
 
   const waiter = {
@@ -1264,18 +1312,29 @@ app.post('/api/games/:id/wait', rlRead, (req, res) => {
     resolve: finish,
     timer: setTimeout(() => {
       set.delete(waiter);
-      finish({ ...buildCompactState(game), timedOut: true });
+      if (set.size === 0 && turnWaiters.get(gameId) === set) {
+        turnWaiters.delete(gameId);
+      }
+      // Re-read from store so LRU eviction or deletion is reflected accurately
+      const latest = store.getGame(gameId);
+      if (!latest) {
+        return finish({ error: 'Game not found', id: gameId, deleted: true }, 404);
+      }
+      finish({ ...buildCompactState(latest), timedOut: true });
     }, timeoutMs),
   };
   set.add(waiter);
 
-  req.on('close', () => {
+  res.on('close', () => {
     if (!settled) {
       settled = true;
       bumpIpCount(waitIpCounts, ip, -1);
     }
     clearTimeout(waiter.timer);
     set.delete(waiter);
+    if (set.size === 0 && turnWaiters.get(gameId) === set) {
+      turnWaiters.delete(gameId);
+    }
   });
 });
 
@@ -1290,6 +1349,16 @@ app.post('/api/games/:id/resign', rlMutate, (req, res) => {
   const role = matchGameToken(game, token);
   if (!admin && !role) {
     return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required to resign' });
+  }
+
+  const timedOutGame = checkActiveTimeout(game);
+  if (timedOutGame) {
+    return res.status(400).json({
+      error: 'Cannot resign after clock expired',
+      result: timedOutGame.result,
+      endReason: timedOutGame.endReason,
+      game: timedOutGame,
+    });
   }
 
   clearEngineTimer(game.id);
@@ -1314,6 +1383,9 @@ app.post('/api/games/:id/resign', rlMutate, (req, res) => {
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
+  if (!game.unlisted && hasSubscribers(game.id, 'lobby:update')) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
   notifyWaiters(game);
   res.json({ game: pub });
 });
@@ -1329,6 +1401,16 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
   const role = matchGameToken(game, token);
   if (!admin && !role) {
     return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required for draw actions' });
+  }
+
+  const timedOutGame = checkActiveTimeout(game);
+  if (timedOutGame) {
+    return res.status(400).json({
+      error: 'Cannot perform draw action after clock expired',
+      result: timedOutGame.result,
+      endReason: timedOutGame.endReason,
+      game: timedOutGame,
+    });
   }
 
   const action = body.action || 'offer';
@@ -1384,6 +1466,9 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
+  if (game.status === 'finished' && !game.unlisted && hasSubscribers(game.id, 'lobby:update')) {
+    broadcast(game.id, 'lobby:update', { summary: summarizeGame(game) });
+  }
   notifyWaiters(game);
   res.json({ game: pub });
 });
@@ -1525,11 +1610,22 @@ app.get('/api/games/:id/events', (req, res) => {
     try { res.write(': ping\n\n'); } catch (_) {}
   }, 20000);
 
-  req.on('close', () => {
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     clearInterval(keepAlive);
-    sseClients.get(gameId)?.delete(res);
+    sseCleanupFns.delete(res);
+    const set = sseClients.get(gameId);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) sseClients.delete(gameId);
+    }
     bumpIpCount(sseIpCounts, ip, -1);
-  });
+  };
+  sseCleanupFns.set(res, cleanup);
+
+  res.on('close', cleanup);
 });
 
 // ---------- WebSocket Server ----------
@@ -1551,11 +1647,11 @@ const wsHeartbeat = setInterval(() => {
 }, 30_000);
 if (wsHeartbeat.unref) wsHeartbeat.unref();
 
-// Lightweight active-clock timeout sweeper flags expired timed games even when no move arrives
+// Lightweight active-clock timeout sweeper queries only expired rows via clock_deadline_ms index
 const timeoutSweepInterval = setInterval(() => {
   try {
     const now = Date.now();
-    const ids = store.listActiveTimedGameIds();
+    const ids = store.listExpiredTimedGameIds(now);
     for (const id of ids) {
       const game = store.getGame(id);
       if (game) checkActiveTimeout(game, now);
