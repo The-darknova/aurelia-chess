@@ -84,6 +84,49 @@ Override the published port with `PORT=8080 docker compose up -d`.
 
 ---
 
+## Configuration & Reverse Proxy Deployment
+
+Configure runtime proxy trust, authentication, and rate limits via environment variables (defaults below match `server/index.js` and `server/security.js`; `docker-compose.yml` overrides `TRUST_PROXY` to `1`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TRUST_PROXY` | `0` (`1` in `docker-compose.yml`) | Trusted proxy hop count for `X-Forwarded-For` (`true` aliases `1`, `false`/empty/`0` disables). |
+| `TRUST_CF_CONNECTING_IP` | `false` (`0` in `docker-compose.yml`) | Set to `1` or `true` to prefer a validated `CF-Connecting-IP` header when `TRUST_PROXY > 0`. |
+| `PUBLIC_BASE_URL` | *(empty)* | Canonical external URL (e.g. `https://chess.example.com`) for generated links and browser WebSocket `Origin` checks. |
+| `ADMIN_API_KEY` | *(empty)* | Optional secret enabling `x-admin-key` header bypass (constant-time compare) for `/move`, `/resign`, `/draw`, `/takeback`, and `DELETE /api/games/:id`. |
+| `WS_MSG_BURST` | `20` | Per-socket WebSocket token-bucket burst capacity (minimum `1`). |
+| `WS_MSG_RATE_PER_SEC` | `10` | Per-socket WebSocket token refill rate per second (minimum `1`). |
+| `RL_CREATE` | `25` | Max `POST /api/games` requests per IP per 60s. |
+| `RL_DUEL` | `6` | Max `POST /api/demo/duel` requests per IP per 60s. |
+| `RL_HINT` | `20` | Max `POST /api/games/:id/hint` requests per IP per 60s. |
+| `RL_MOVE` | `240` | Max `POST /api/games/:id/move` requests per IP per 60s. |
+| `RL_MUTATE` | `40` | Max match control requests (`DELETE /api/games/:id`, `/join`, `/resign`, `/draw`, `/takeback`) per IP per 60s. |
+| `RL_READ` | `600` | Max read/wait requests (`GET /api/games`, `GET /api/games/:id`, `/state`, `/wait`, `/api/leaderboard`) per IP per 60s. |
+
+Per-IP connection caps (`MAX_WS_PER_IP=20`, `MAX_SSE_PER_IP=10`, `MAX_WAIT_PER_IP=20`) also key off the resolved client IP; `MAX_WS_GLOBAL=500` caps total concurrent WebSocket connections.
+
+### Reverse Proxy Hop Depth (`TRUST_PROXY`)
+
+When `TRUST_PROXY` is greater than `0`, client IP resolution selects the rightmost proxy-appended entry (`X-Forwarded-For` index `length - hopCount`) so spoofed client prefixes cannot bypass rate limits:
+
+- **`TRUST_PROXY=0`**: Direct exposure with no reverse proxy. Ignores `X-Forwarded-For` and `CF-Connecting-IP`.
+- **`TRUST_PROXY=1`**: Single reverse proxy in front of the app (for example, nginx, Caddy, Traefik, or `cloudflared` connecting directly to Aurelia Chess).
+- **`TRUST_PROXY=2`**: Cloudflare plus an origin reverse proxy (for example, Cloudflare -> nginx/Caddy -> Aurelia Chess), avoiding collapsing all visitors onto the origin proxy IP.
+
+### Cloudflare (`TRUST_CF_CONNECTING_IP`)
+
+Enable `TRUST_CF_CONNECTING_IP=1` (alongside `TRUST_PROXY=1` or `2`) **only** when origin firewall rules or a private tunnel (such as `cloudflared`) ensure traffic reaches Aurelia Chess exclusively through Cloudflare. If clients can reach the origin directly, leaving `TRUST_CF_CONNECTING_IP=0` prevents attackers from spoofing `CF-Connecting-IP` to evade per-IP rate limits and connection caps.
+
+Example Docker Compose `.env` for Cloudflare + `cloudflared`:
+
+```dotenv
+TRUST_PROXY=1
+TRUST_CF_CONNECTING_IP=1
+PUBLIC_BASE_URL=https://chess.example.com
+```
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
