@@ -898,8 +898,9 @@
         }
       },
       onAnnotate: (list) => {
-        if (ws && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, annotations: list }));
+        const token = pickSeatToken(game);
+        if (token && ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, token, annotations: list }));
         }
       },
     });
@@ -981,7 +982,7 @@
                 </div>
               </div>
             </div>
-            <div class="clock-box ${isTurn && game.timeControl?.initialMs > 0 ? 'running' : ''} ${low ? 'low' : ''}" data-clock-side="${side}">
+            <div class="clock-box ${isTurn && game.timeControl?.initialMs > 0 && (game.moveHistory?.length || game.moveCount || 0) > 0 ? 'running' : ''} ${low ? 'low' : ''}" data-clock-side="${side}">
               ${formatClock(clkMs)}
             </div>
           `,
@@ -1424,10 +1425,10 @@
       } catch (_) {}
     };
 
-    // Live clock ticking display
+    // Live clock ticking display (starts only after move 1)
     if (clockInterval) clearInterval(clockInterval);
     clockInterval = setInterval(() => {
-      if (!game || game.status !== 'active' || !game.timeControl?.initialMs) return;
+      if (!game || game.status !== 'active' || !game.timeControl?.initialMs || !(game.moveHistory && game.moveHistory.length > 0)) return;
       const side = game.turn === 'w' ? 'white' : 'black';
       const cur = Math.max(0, (game.clocks[side] || 0) - 1000);
       game.clocks[side] = cur;
