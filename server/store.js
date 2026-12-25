@@ -18,6 +18,98 @@ const DATA_DIR = process.env.AURELIA_DATA_DIR || path.join(__dirname, '..', 'dat
 const DB_PATH = path.join(DATA_DIR, 'aurelia.db');
 const LEGACY_JSON_PATH = path.join(DATA_DIR, 'store.json');
 const CACHE_MAX = 256;
+const STANDARD_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+function positionKey(fen) {
+  return String(fen || '').trim().split(/\s+/).slice(0, 4).join(' ');
+}
+
+function getEffectiveStartFen(game) {
+  if (game && game.initialFen) return game.initialFen;
+  const history = game && Array.isArray(game.moveHistory) ? game.moveHistory : [];
+  if (history.length === 0) return (game && game.fen) || STANDARD_START_FEN;
+  // Legacy rows created before initial_fen existed: verify move 1 fits standard start
+  try {
+    const probe = new Chess(STANDARD_START_FEN);
+    const m = probe.move(history[0].san);
+    if (m && positionKey(probe.fen()) === positionKey(history[0].fen)) {
+      return STANDARD_START_FEN;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function countPositionOccurrences(game, targetFen) {
+  const targetKey = positionKey(targetFen);
+  if (!targetKey) return 0;
+  const startFen = getEffectiveStartFen(game);
+  let count = startFen && positionKey(startFen) === targetKey ? 1 : 0;
+  const history = (game && game.moveHistory) || [];
+  for (const m of history) {
+    if (m && m.fen && positionKey(m.fen) === targetKey) count++;
+  }
+  return count;
+}
+
+function escapePgnHeader(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function formatPgnDate(isoString) {
+  const d = isoString ? new Date(isoString) : new Date();
+  if (Number.isNaN(d.getTime())) return '????.??.??';
+  const y = String(d.getUTCFullYear()).padStart(4, '0');
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}.${m}.${day}`;
+}
+
+function buildGamePgn(game) {
+  const startFen = getEffectiveStartFen(game) || STANDARD_START_FEN;
+  const isCustomFen = startFen.trim() !== STANDARD_START_FEN;
+  const result = game.result || '*';
+  const headers = [
+    `[Event "${escapePgnHeader(game.title || 'Aurelia Chess Arena')}"]`,
+    `[Site "Aurelia Chess"]`,
+    `[Date "${formatPgnDate(game.createdAt)}"]`,
+    `[Round "-"]`,
+    `[White "${escapePgnHeader(game.players?.white?.name || 'White')}"]`,
+    `[Black "${escapePgnHeader(game.players?.black?.name || 'Black')}"]`,
+    `[Result "${escapePgnHeader(result)}"]`,
+  ];
+  if (isCustomFen) {
+    headers.push(`[SetUp "1"]`);
+    headers.push(`[FEN "${escapePgnHeader(startFen)}"]`);
+  }
+
+  const history = (game && game.moveHistory) || [];
+  const tokens = [];
+  let startMoveNum = 1;
+  let startsWithBlack = false;
+  if (isCustomFen) {
+    const parts = startFen.trim().split(/\s+/);
+    startsWithBlack = parts[1] === 'b';
+    const parsed = Number.parseInt(parts[5], 10);
+    if (Number.isFinite(parsed) && parsed >= 1) startMoveNum = parsed;
+  }
+
+  for (let i = 0; i < history.length; i++) {
+    const m = history[i];
+    if (i === 0 && startsWithBlack) {
+      tokens.push(`${startMoveNum}... ${m.san}`);
+    } else {
+      const offset = startsWithBlack ? i + 1 : i;
+      const moveNum = startMoveNum + Math.floor(offset / 2);
+      if (m.color === 'w' || (startsWithBlack && offset % 2 === 0)) {
+        tokens.push(`${moveNum}. ${m.san}`);
+      } else {
+        tokens.push(m.san);
+      }
+    }
+  }
+  tokens.push(result);
+  return `${headers.join('\n')}\n\n${tokens.join(' ')}`;
+}
 
 const SEED_PLAYERS = [
   { id: 'engine-master', name: 'Aurelia Master', type: 'engine', model: 'Aurelia AlphaBeta d4', elo: 2050, wins: 14, draws: 3, losses: 1, totalThinkMs: 18400, moves: 480, color: '#c9a45c' },
@@ -112,6 +204,7 @@ function buildSeedShowcaseGame() {
     endReason: 'checkmate',
     winner: 'white',
     fen: chess.fen(),
+    initialFen: STANDARD_START_FEN,
     pgn: chess.pgn(),
     turn: 'b',
     timeControl: { initialMs: 0, incrementMs: 0, label: 'Classical' },
@@ -126,6 +219,7 @@ function buildSeedShowcaseGame() {
     createdAt: new Date(baseTs).toISOString(),
     updatedAt: new Date(updatedAtMs).toISOString(),
     updatedAtMs,
+    eloRecorded: false,
   };
 }
 
@@ -140,6 +234,7 @@ class Store {
     this._initSchema();
     this._prepareStatements();
     this._bootstrap();
+    this._migrateLegacyEngineLeaderboard();
   }
 
   _configurePragmas() {
@@ -177,7 +272,9 @@ class Store {
         updated_at TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         creator_token TEXT,
-        unlisted INTEGER NOT NULL DEFAULT 0
+        unlisted INTEGER NOT NULL DEFAULT 0,
+        initial_fen TEXT,
+        elo_recorded INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS moves (
@@ -214,6 +311,12 @@ class Store {
     if (!cols.has('unlisted')) {
       this.db.exec('ALTER TABLE games ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('initial_fen')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN initial_fen TEXT');
+    }
+    if (!cols.has('elo_recorded')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN elo_recorded INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   _prepareStatements() {
@@ -224,12 +327,14 @@ class Store {
           id, title, mode, status, result, end_reason, winner,
           fen, pgn, turn, engine_level, move_count, last_san,
           time_control_json, players_json, clocks_json, draw_offer,
-          created_at, updated_at, updated_at_ms, creator_token, unlisted
+          created_at, updated_at, updated_at_ms, creator_token, unlisted,
+          initial_fen, elo_recorded
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?,
+          ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -251,8 +356,14 @@ class Store {
           updated_at = excluded.updated_at,
           updated_at_ms = excluded.updated_at_ms,
           creator_token = COALESCE(excluded.creator_token, games.creator_token),
-          unlisted = excluded.unlisted
+          unlisted = excluded.unlisted,
+          initial_fen = COALESCE(excluded.initial_fen, games.initial_fen),
+          elo_recorded = MAX(games.elo_recorded, excluded.elo_recorded)
       `),
+      markEloRecorded: this.db.prepare('UPDATE games SET elo_recorded = 1 WHERE id = ? AND elo_recorded = 0'),
+      listActiveTimedGameIds: this.db.prepare(
+        "SELECT id FROM games WHERE status = 'active' AND move_count > 0 AND json_extract(time_control_json, '$.initialMs') > 0"
+      ),
       getGame: this.db.prepare('SELECT * FROM games WHERE id = ?'),
       listGames: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'),
       listGamesByStatus: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 AND status = ? ORDER BY updated_at_ms DESC LIMIT ?'),
@@ -289,6 +400,8 @@ class Store {
       `),
       getLeaderboardRow: this.db.prepare('SELECT * FROM leaderboard WHERE id = ?'),
       listLeaderboard: this.db.prepare('SELECT * FROM leaderboard ORDER BY elo DESC'),
+      listLegacyEngineRows: this.db.prepare("SELECT * FROM leaderboard WHERE id LIKE 'engine-aurelia-%'"),
+      deleteLeaderboardRow: this.db.prepare('DELETE FROM leaderboard WHERE id = ?'),
     };
   }
 
@@ -399,7 +512,9 @@ class Store {
       game.updatedAt,
       updatedAtMs,
       game.creatorToken || null,
-      game.unlisted ? 1 : 0
+      game.unlisted ? 1 : 0,
+      game.initialFen || null,
+      game.eloRecorded ? 1 : 0
     );
   }
 
@@ -427,6 +542,8 @@ class Store {
       updatedAtMs: row.updated_at_ms,
       creatorToken: row.creator_token || null,
       unlisted: Boolean(row.unlisted),
+      initialFen: row.initial_fen || null,
+      eloRecorded: Boolean(row.elo_recorded),
     };
     if (moveHistory !== null) {
       game.moveHistory = moveHistory;
@@ -471,7 +588,7 @@ class Store {
     const mode = opts.mode || 'agent_vs_engine';
     const engineLevel = opts.engineLevel || 'club';
     const timeControl = opts.timeControl || { initialMs: 0, incrementMs: 0, label: 'Unlimited' };
-    const startFen = opts.fen || new Chess().fen();
+    const startFen = opts.fen || STANDARD_START_FEN;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -494,6 +611,7 @@ class Store {
       endReason: null,
       winner: null,
       fen: startFen,
+      initialFen: startFen,
       pgn: '',
       turn: startFen.split(' ')[1] || 'w',
       timeControl,
@@ -504,7 +622,7 @@ class Store {
       clocks: {
         white: timeControl.initialMs || 0,
         black: timeControl.initialMs || 0,
-        lastTickAt: timeControl.initialMs > 0 ? nowMs : null,
+        lastTickAt: null,
       },
       engineLevel,
       moveHistory: [],
@@ -514,6 +632,7 @@ class Store {
       updatedAtMs: nowMs,
       creatorToken: makeToken(),
       unlisted: Boolean(opts.unlisted),
+      eloRecorded: false,
     };
 
     if (mode === 'agent_vs_agent' && (!game.players.white.joined || !game.players.black.joined)) {
@@ -589,6 +708,54 @@ class Store {
     return row ? Number(row.cnt) : 0;
   }
 
+  listActiveTimedGameIds() {
+    return this.stmts.listActiveTimedGameIds.all().map((row) => row.id);
+  }
+
+  _migrateLegacyEngineLeaderboard() {
+    const legacyRows = this.stmts.listLegacyEngineRows.all();
+    if (!legacyRows.length) return;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let merged = 0;
+      for (const row of legacyRows) {
+        if (row.type !== 'engine') continue;
+        const suffix = row.id.slice('engine-aurelia-'.length).replace(/^-+|-+$/g, '');
+        if (!suffix) continue;
+        const targetId = `engine-${suffix}`;
+        if (targetId === row.id) continue;
+
+        const targetRow = this.stmts.getLeaderboardRow.get(targetId);
+        if (targetRow) {
+          const target = this._rowToLeaderboard(targetRow);
+          const legacy = this._rowToLeaderboard(row);
+          target.wins += legacy.wins;
+          target.draws += legacy.draws;
+          target.losses += legacy.losses;
+          target.totalThinkMs += legacy.totalThinkMs;
+          target.moves += legacy.moves;
+          // Legacy duplicate engine rows started at 1300 Elo; preserve net Elo delta on merge
+          target.elo += (legacy.elo - 1300);
+          this._writeLeaderboardRow(target);
+        } else {
+          const moved = this._rowToLeaderboard(row);
+          moved.id = targetId;
+          this._writeLeaderboardRow(moved);
+        }
+        this.stmts.deleteLeaderboardRow.run(row.id);
+        merged++;
+      }
+      this.db.exec('COMMIT');
+      if (merged > 0) {
+        console.log(`  ✦  Merged ${merged} legacy engine-aurelia-* leaderboard row(s) into engine-*`);
+      }
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   pruneOldGames({ maxGames = 2000, maxAgeDays = 14 } = {}) {
     const cutoffMs = Date.now() - maxAgeDays * 86_400_000;
     const aged = this.stmts.pruneByAge.run(cutoffMs).changes || 0;
@@ -602,8 +769,22 @@ class Store {
     return aged + capped;
   }
 
+  _leaderboardSlug(player) {
+    if (player && player.type === 'engine') {
+      if (player.level) {
+        return `engine-${String(player.level).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28)}`;
+      }
+      const match = /^aurelia\s+(master|strong|club|casual)$/i.exec(String(player.name || '').trim());
+      if (match) {
+        return `engine-${match[1].toLowerCase()}`;
+      }
+    }
+    const type = (player && player.type) || 'agent';
+    return `${type}-${String((player && player.name) || 'anon').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
+  }
+
   ensureLeaderboardEntry(player) {
-    const slug = `${player.type}-${String(player.name || 'anon').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
+    const slug = this._leaderboardSlug(player);
     const existing = this.stmts.getLeaderboardRow.get(slug);
     if (existing) return this._rowToLeaderboard(existing);
 
@@ -625,43 +806,61 @@ class Store {
   }
 
   recordResult(game) {
-    if (!game || !game.result || game.mode === 'demo' || game.mode === 'showcase') return;
+    if (!game || !game.result || game.mode === 'demo' || game.mode === 'showcase') return false;
+    if (game.eloRecorded) return false;
     // Require at least 10 plies (5 full moves) to prevent 0-move resign Elo farming
-    if (!game.moveHistory || game.moveHistory.length < 10) return;
-    const wEntry = this.ensureLeaderboardEntry(game.players.white);
-    const bEntry = this.ensureLeaderboardEntry(game.players.black);
+    if (!game.moveHistory || game.moveHistory.length < 10) return false;
 
-    const wMoves = game.moveHistory.filter((m) => m.color === 'w');
-    const bMoves = game.moveHistory.filter((m) => m.color === 'b');
-    wEntry.moves += wMoves.length;
-    bEntry.moves += bMoves.length;
-    wEntry.totalThinkMs += wMoves.reduce((s, m) => s + (m.thinkTimeMs || 0), 0);
-    bEntry.totalThinkMs += bMoves.reduce((s, m) => s + (m.thinkTimeMs || 0), 0);
+    const wSlug = this._leaderboardSlug(game.players.white);
+    const bSlug = this._leaderboardSlug(game.players.black);
 
-    const K = 24;
-    const expW = 1 / (1 + Math.pow(10, (bEntry.elo - wEntry.elo) / 400));
-    let scoreW = 0.5;
-    if (game.result === '1-0') {
-      scoreW = 1;
-      wEntry.wins++;
-      bEntry.losses++;
-    } else if (game.result === '0-1') {
-      scoreW = 0;
-      wEntry.losses++;
-      bEntry.wins++;
-    } else {
-      wEntry.draws++;
-      bEntry.draws++;
-    }
-
-    wEntry.elo = Math.round(wEntry.elo + K * (scoreW - expW));
-    bEntry.elo = Math.round(bEntry.elo + K * ((1 - scoreW) - (1 - expW)));
-
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      this._writeLeaderboardRow(wEntry);
-      this._writeLeaderboardRow(bEntry);
+      const claim = this.stmts.markEloRecorded.run(game.id);
+      if (!claim || claim.changes === 0) {
+        this.db.exec('ROLLBACK');
+        game.eloRecorded = true;
+        return false;
+      }
+
+      if (wSlug !== bSlug) {
+        const wEntry = this.ensureLeaderboardEntry(game.players.white);
+        const bEntry = this.ensureLeaderboardEntry(game.players.black);
+
+        const wMoves = game.moveHistory.filter((m) => m.color === 'w');
+        const bMoves = game.moveHistory.filter((m) => m.color === 'b');
+        wEntry.moves += wMoves.length;
+        bEntry.moves += bMoves.length;
+        wEntry.totalThinkMs += wMoves.reduce((s, m) => s + (m.thinkTimeMs || 0), 0);
+        bEntry.totalThinkMs += bMoves.reduce((s, m) => s + (m.thinkTimeMs || 0), 0);
+
+        const K = 24;
+        const expW = 1 / (1 + Math.pow(10, (bEntry.elo - wEntry.elo) / 400));
+        let scoreW = 0.5;
+        if (game.result === '1-0') {
+          scoreW = 1;
+          wEntry.wins++;
+          bEntry.losses++;
+        } else if (game.result === '0-1') {
+          scoreW = 0;
+          wEntry.losses++;
+          bEntry.wins++;
+        } else {
+          wEntry.draws++;
+          bEntry.draws++;
+        }
+
+        wEntry.elo = Math.round(wEntry.elo + K * (scoreW - expW));
+        bEntry.elo = Math.round(bEntry.elo + K * ((1 - scoreW) - (1 - expW)));
+
+        this._writeLeaderboardRow(wEntry);
+        this._writeLeaderboardRow(bEntry);
+      }
+
       this.db.exec('COMMIT');
+      game.eloRecorded = true;
+      this._cacheSet(game);
+      return true;
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
@@ -698,4 +897,13 @@ class Store {
   }
 }
 
-module.exports = { Store, makeId, makeToken, DB_PATH };
+module.exports = {
+  Store,
+  makeId,
+  makeToken,
+  DB_PATH,
+  STANDARD_START_FEN,
+  positionKey,
+  countPositionOccurrences,
+  buildGamePgn,
+};

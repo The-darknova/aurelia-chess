@@ -19,9 +19,11 @@ const http = require('http');
 const zlib = require('zlib');
 const assert = require('assert');
 const { spawn } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
 const WebSocket = require('ws');
 
 const { chooseBestMove, evaluateFenFast } = require('../server/engine');
+const { buildGamePgn } = require('../server/store');
 const { getTrustedClientIp } = require('../server/security');
 
 const ROOT = path.join(__dirname, '..');
@@ -400,7 +402,357 @@ async function runTests() {
       assert.strictEqual(after.data.lastMove.thought, 'SQLite WAL test');
     });
 
-    // 9. Trusted client IP extraction & spoofed X-Forwarded-For resistance under TRUST_PROXY=1
+    // 9. Issue #4: Threefold repetition draw + full PGN headers/movelist
+    await step('Threefold repetition draw and full PGN generation (#4)', async () => {
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'RepWhite',
+        blackName: 'RepBlack',
+        title: 'Repetition Check',
+      })).data;
+      const seq = ['Nf3', 'Nf6', 'Ng1', 'Ng8', 'Nf3', 'Nf6', 'Ng1', 'Ng8'];
+      let lastRes = null;
+      for (let i = 0; i < seq.length; i++) {
+        lastRes = await req('POST', `/api/games/${g.id}/move`, { move: seq[i] }, {
+          'x-seat-token': i % 2 === 0 ? g.whiteToken : g.blackToken,
+        });
+        assert.strictEqual(lastRes.status, 200);
+      }
+      const fin = (await req('GET', `/api/games/${g.id}`)).data;
+      assert.strictEqual(fin.status, 'finished');
+      assert.strictEqual(fin.endReason, 'repetition');
+      assert.strictEqual(fin.result, '1/2-1/2');
+      assert.strictEqual(fin.isDraw, true);
+      assert.strictEqual(fin.moveCount, 8);
+      assert.ok(fin.pgn.includes('[Event "Repetition Check"]'));
+      assert.ok(fin.pgn.includes('[Site "Aurelia Chess"]'));
+      assert.ok(fin.pgn.includes('[Date "'));
+      assert.ok(fin.pgn.includes('[White "RepWhite"]'));
+      assert.ok(fin.pgn.includes('[Black "RepBlack"]'));
+      assert.ok(fin.pgn.includes('[Result "1/2-1/2"]'));
+      assert.ok(!fin.pgn.includes('[SetUp "1"]'));
+      assert.ok(!fin.pgn.includes('[FEN "'));
+      assert.ok(fin.pgn.includes('1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 1/2-1/2'));
+
+      // Custom FEN PGN includes SetUp and FEN headers and handles Black-to-move numbering
+      const customPgn = buildGamePgn({
+        title: 'Custom End',
+        initialFen: '8/8/6q1/8/8/7K/5k2/8 b - - 3 84',
+        createdAt: '2026-12-25T00:00:00.000Z',
+        players: { white: { name: 'W' }, black: { name: 'B' } },
+        result: '0-1',
+        moveHistory: [{ san: 'Qh5#', color: 'b' }],
+      });
+      assert.ok(customPgn.includes('[SetUp "1"]'));
+      assert.ok(customPgn.includes('[FEN "8/8/6q1/8/8/7K/5k2/8 b - - 3 84"]'));
+      assert.ok(customPgn.includes('84... Qh5# 0-1'));
+    });
+
+    // 10. Issue #5: Engine leaderboard slug alignment, self-play skip, and idempotent migration
+    await step('Engine leaderboard slug alignment, self-play skip & legacy migration (#5)', async () => {
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_engine',
+        agentSide: 'white',
+        agentName: 'SlugTester',
+        engineLevel: 'club',
+      })).data;
+      const whitePlan = ['e4', 'Nf3', 'Nc3', 'Bc4', 'd3', 'O-O'];
+      for (const desired of whitePlan) {
+        let st = null;
+        for (let t = 0; t < 50; t++) {
+          st = (await req('GET', `/api/games/${g.id}/state`)).data;
+          if (st.turn === 'white' || st.status === 'finished') break;
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (st.status === 'finished') break;
+        const mv = st.legalMoves.includes(desired) ? desired : st.legalMoves[0];
+        const r = await req('POST', `/api/games/${g.id}/move`, { move: mv }, { 'x-seat-token': g.agentToken });
+        assert.strictEqual(r.status, 200);
+      }
+      for (let t = 0; t < 50; t++) {
+        const st = (await req('GET', `/api/games/${g.id}/state`)).data;
+        if (st.ply >= 10 || st.status === 'finished') break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const stBeforeResign = (await req('GET', `/api/games/${g.id}/state`)).data;
+      assert.ok(stBeforeResign.ply >= 10, `Expected >=10 plies, got ${stBeforeResign.ply}`);
+      if (stBeforeResign.status !== 'finished') {
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.agentToken })).status, 200);
+      }
+
+      const lb = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      const clubRows = lb.filter((p) => p.name === 'Aurelia Club');
+      assert.strictEqual(clubRows.length, 1, `Expected 1 Aurelia Club row, found: ${JSON.stringify(clubRows)}`);
+      assert.strictEqual(clubRows[0].id, 'engine-club');
+      assert.strictEqual(clubRows[0].games, 19);
+
+      // Self-play with identical name skips Elo/stats updates
+      const self = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'MirrorBot',
+        blackName: 'MirrorBot',
+      })).data;
+      const selfMoves = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'd3', 'Nf6', 'c3', 'd6'];
+      for (let i = 0; i < selfMoves.length; i++) {
+        assert.strictEqual((await req('POST', `/api/games/${self.id}/move`, { move: selfMoves[i] }, {
+          'x-seat-token': i % 2 === 0 ? self.whiteToken : self.blackToken,
+        })).status, 200);
+      }
+      assert.strictEqual((await req('POST', `/api/games/${self.id}/resign`, {}, { 'x-seat-token': self.blackToken })).status, 200);
+      const lbAfterSelf = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      assert.ok(!lbAfterSelf.some((p) => p.name === 'MirrorBot'), 'Self-play must skip leaderboard/Elo mutation');
+
+      // One-time idempotent startup migration merges legacy engine-aurelia-* into engine-*
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-mig-'));
+      try {
+        const runMigCheck = (script) => new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, ['-e', script], {
+            env: { ...process.env, AURELIA_DATA_DIR: migDir },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          child.stdout.on('data', (d) => { out += d; });
+          child.stderr.on('data', (d) => { err += d; });
+          child.once('exit', (code) => {
+            if (code === 0) resolve(out.trim());
+            else reject(new Error(`Migration subprocess exited ${code}: ${err}`));
+          });
+        });
+
+        await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          s.db.prepare("INSERT INTO leaderboard (id,name,type,model,elo,wins,draws,losses,total_think_ms,moves,color) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .run('engine-aurelia-club','Aurelia Club','engine','AlphaBeta d2',1294,0,0,1,1400,20,'#8fa998');
+          s.db.prepare("INSERT INTO leaderboard (id,name,type,model,elo,wins,draws,losses,total_think_ms,moves,color) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+            .run('engine-aurelia-custom','Aurelia Custom','engine','AlphaBeta',1312,1,0,0,500,15,'#8fa998');
+          s.close();
+        `);
+        const out1 = await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const lb = s.getLeaderboard();
+          s.close();
+          console.log(JSON.stringify(lb));
+        `);
+        assert.ok(out1.includes('Merged 2 legacy engine-aurelia-*'), `Expected migration log, got: ${out1}`);
+        const lb1 = JSON.parse(out1.split('\n').pop());
+        assert.ok(!lb1.some((p) => p.id.startsWith('engine-aurelia-')));
+        const mergedClub = lb1.find((p) => p.id === 'engine-club');
+        assert.strictEqual(mergedClub.elo, 1314);
+        assert.strictEqual(mergedClub.losses, 10);
+        assert.strictEqual(mergedClub.games, 19);
+        assert.strictEqual(mergedClub.moves, 410);
+        assert.strictEqual(mergedClub.totalThinkMs, 6600);
+        assert.ok(lb1.some((p) => p.id === 'engine-custom' && p.elo === 1312));
+
+        // Re-running startup migration is strictly idempotent
+        const out2 = await runMigCheck(`
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const lb = s.getLeaderboard();
+          s.close();
+          console.log(JSON.stringify(lb));
+        `);
+        assert.ok(!out2.includes('Merged '), 'Second startup must not merge anything');
+        const mergedClub2 = JSON.parse(out2.split('\n').pop()).find((p) => p.id === 'engine-club');
+        assert.deepStrictEqual(mergedClub2, mergedClub);
+      } finally {
+        fs.rmSync(migDir, { recursive: true, force: true });
+      }
+    });
+
+    // 11. Issue #6: Takeback guards, idempotent Elo recording, engine rescheduling & PGN sync
+    await step('Takeback rejected on finished/showcase, idempotent Elo, and engine reschedule (#6)', async () => {
+      assert.strictEqual((await req('POST', '/api/games/opera1858/takeback', {})).status, 400);
+
+      const g = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'TbGuardW',
+        blackName: 'TbGuardB',
+      })).data;
+      const moves = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'd3', 'Nf6', 'c3', 'd6'];
+      for (let i = 0; i < moves.length; i++) {
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/move`, { move: moves[i] }, {
+          'x-seat-token': i % 2 === 0 ? g.whiteToken : g.blackToken,
+        })).status, 200);
+      }
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/resign`, {}, { 'x-seat-token': g.blackToken })).status, 200);
+      const lbBefore = (await req('GET', '/api/leaderboard')).data.leaderboard.find((p) => p.name === 'TbGuardW');
+      assert.strictEqual(lbBefore.wins, 1);
+      assert.strictEqual(lbBefore.elo, 1512);
+
+      // Finished game takeback rejected with 400
+      assert.strictEqual((await req('POST', `/api/games/${g.id}/takeback`, {}, { 'x-seat-token': g.whiteToken })).status, 400);
+
+      // Direct Store.recordResult() call is strictly idempotent even with a stale eloRecorded=false copy
+      const checkEloIdem = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', `
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          const game = s.getGame(${JSON.stringify(g.id)});
+          const res1 = s.recordResult(game);
+          const stale = { ...game, eloRecorded: false };
+          const res2 = s.recordResult(stale);
+          const row = s.getLeaderboard().find((p) => p.name === 'TbGuardW');
+          const persisted = s.db.prepare('SELECT elo_recorded FROM games WHERE id = ?').get(${JSON.stringify(g.id)});
+          s.close();
+          console.log(JSON.stringify({ res1, res2, wins: row.wins, elo: row.elo, eloRecorded: persisted.elo_recorded }));
+        `], { env: { ...process.env, AURELIA_DATA_DIR: tmpDir }, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = ''; let err = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.stderr.on('data', (d) => { err += d; });
+        child.once('exit', (code) => code === 0 ? resolve(JSON.parse(out.trim())) : reject(new Error(err)));
+      });
+      assert.deepStrictEqual(checkEloIdem, { res1: false, res2: false, wins: 1, elo: 1512, eloRecorded: 1 });
+
+      // Takeback leaving engine to move triggers maybeScheduleEngineMove and updates PGN
+      const eng = (await req('POST', '/api/games', {
+        mode: 'agent_vs_engine',
+        agentSide: 'black',
+        agentName: 'TbEngBlack',
+        engineLevel: 'casual',
+      })).data;
+      let st1 = null;
+      for (let t = 0; t < 40; t++) {
+        st1 = (await req('GET', `/api/games/${eng.id}/state`)).data;
+        if (st1.ply === 1) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.strictEqual(st1.ply, 1);
+      const tbEng = await req('POST', `/api/games/${eng.id}/takeback`, {}, { 'x-seat-token': eng.agentToken });
+      assert.strictEqual(tbEng.status, 200);
+      assert.strictEqual(tbEng.data.game.moveCount, 0);
+      assert.ok(tbEng.data.game.pgn.endsWith('\n\n*'), `Expected empty PGN after takeback, got: ${tbEng.data.game.pgn}`);
+
+      let st2 = null;
+      for (let t = 0; t < 40; t++) {
+        st2 = (await req('GET', `/api/games/${eng.id}/state`)).data;
+        if (st2.ply >= 1) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.strictEqual(st2.ply, 1, 'Engine must reschedule and replay after takeback');
+    });
+
+    // 12. Issue #7: Move-0 clock stability, pre-mutation timeout flagging, and active sweeper
+    await step('Move-0 clock stability, post-flag move not committed, and timeout sweeper (#7)', async () => {
+      // Move-0 clock must not tick
+      const clk0 = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'ClkW0',
+        blackName: 'ClkB0',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual(clk0.game.clocks.white, 60000);
+      assert.strictEqual(clk0.game.clocks.black, 60000);
+      await new Promise((r) => setTimeout(r, 600));
+      const clk0After = (await req('GET', `/api/games/${clk0.id}`)).data;
+      assert.strictEqual(clk0After.moveCount, 0);
+      assert.strictEqual(clk0After.clocks.white, 60000);
+      assert.strictEqual(clk0After.clocks.black, 60000);
+
+      // Post-flag move check: create timed game, play 2 plies, expire White clock in DB, restart, submit move
+      const gPost = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'FlagW',
+        blackName: 'FlagB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gPost.id}/move`, { move: 'e4' }, { 'x-seat-token': gPost.whiteToken })).status, 200);
+      const afterE5 = (await req('POST', `/api/games/${gPost.id}/move`, { move: 'e5' }, { 'x-seat-token': gPost.blackToken })).data.game;
+      assert.strictEqual(afterE5.moveCount, 2);
+
+      // Also prepare games for the active timeout sweeper and expired-clock takeback guard
+      const gSweep = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'SweepW',
+        blackName: 'SweepB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd4' }, { 'x-seat-token': gSweep.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd5' }, { 'x-seat-token': gSweep.blackToken })).status, 200);
+
+      const gTbExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'TbExpW',
+        blackName: 'TbExpB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c4' }, { 'x-seat-token': gTbExp.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c5' }, { 'x-seat-token': gTbExp.blackToken })).status, 200);
+
+      await stopServer(proc.child);
+      const db = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredClocks = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
+      db.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredClocks, gPost.id);
+      db.close();
+
+      proc = await startServer(tmpDir);
+      const postFlag = await req('POST', `/api/games/${gPost.id}/move`, { move: 'Nf3' }, { 'x-seat-token': gPost.whiteToken });
+      assert.strictEqual(postFlag.status, 200);
+      assert.strictEqual(postFlag.data.timedOut, true);
+      assert.strictEqual(postFlag.data.game.status, 'finished');
+      assert.strictEqual(postFlag.data.game.endReason, 'timeout');
+      assert.strictEqual(postFlag.data.game.winner, 'black');
+      assert.strictEqual(postFlag.data.game.result, '0-1');
+      assert.strictEqual(postFlag.data.game.moveCount, 2, 'Post-flag move must not be committed');
+      assert.strictEqual(postFlag.data.game.fen, afterE5.fen);
+      assert.ok(!postFlag.data.game.pgn.includes('Nf3'));
+      assert.ok(postFlag.data.game.pgn.includes('0-1'));
+
+      // Expired-clock takeback must return 400 and flag the game instead of erasing timeout
+      await stopServer(proc.child);
+      const dbTb = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredTb = JSON.stringify({ white: 100, black: 60000, lastTickAt: Date.now() - 2000 });
+      dbTb.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredTb, gTbExp.id);
+      dbTb.close();
+
+      proc = await startServer(tmpDir);
+      const tbExp = await req('POST', `/api/games/${gTbExp.id}/takeback`, {}, { 'x-seat-token': gTbExp.whiteToken });
+      assert.strictEqual(tbExp.status, 400);
+      assert.strictEqual(tbExp.data.endReason, 'timeout');
+      assert.strictEqual(tbExp.data.game.status, 'finished');
+      assert.strictEqual(tbExp.data.game.winner, 'black');
+      assert.strictEqual(tbExp.data.game.result, '0-1');
+      assert.strictEqual(tbExp.data.game.moveCount, 2, 'Expired-clock takeback must not rewind moves');
+      assert.strictEqual(tbExp.data.game.clocks.white, 0);
+
+      // Active timeout sweeper flags expired game even with zero incoming moves
+      await stopServer(proc.child);
+      const db2 = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredSweep = JSON.stringify({ white: 200, black: 60000, lastTickAt: Date.now() - 2000 });
+      db2.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredSweep, gSweep.id);
+      db2.close();
+
+      proc = await startServer(tmpDir);
+      const wsSwept = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gSweep.id}`);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error('Timed out waiting for game:update timeout broadcast'));
+        }, 3500);
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.event === 'game:update' && msg.payload?.game?.status === 'finished') {
+            clearTimeout(timer);
+            ws.close();
+            resolve(msg.payload.game);
+          }
+        });
+        ws.on('error', (err) => { clearTimeout(timer); reject(err); });
+      });
+      const swept = (await req('GET', `/api/games/${gSweep.id}`)).data;
+      assert.strictEqual(wsSwept.endReason, 'timeout');
+      assert.strictEqual(swept.status, 'finished', 'Timeout sweeper must flag expired active game');
+      assert.strictEqual(swept.endReason, 'timeout');
+      assert.strictEqual(swept.winner, 'black');
+      assert.strictEqual(swept.result, '0-1');
+      assert.strictEqual(swept.moveCount, 2);
+      assert.strictEqual(swept.clocks.white, 0);
+    });
+
+    // 13. Trusted client IP extraction & spoofed X-Forwarded-For resistance under TRUST_PROXY=1
     await step('getTrustedClientIp and spoofed X-Forwarded-For WS/HTTP limits under TRUST_PROXY=1', async () => {
       // Direct helper checks
       assert.strictEqual(
