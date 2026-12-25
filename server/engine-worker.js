@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Aurelia Chess — Worker Thread for Non-Blocking Engine Search & Evaluation
+ * Aurelia Chess - Worker Thread for Non-Blocking Engine Search & Evaluation
  * Runs chooseBestMove() and batch evaluateFenFast() off the main HTTP/WebSocket event loop.
  */
 

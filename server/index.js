@@ -1165,6 +1165,10 @@ app.post('/api/games', rlCreate, async (req, res) => {
     seatCfg[oppSide] = { name: engineLabel, type: 'engine', model: `AlphaBeta d${LEVELS[engineLevel].depth} (${LEVELS[engineLevel].elo})`, color: '#8fa998', joined: true, level: engineLevel };
   }
 
+  if (mode === 'demo' && importedHistory && store.countActiveByMode('demo') >= MAX_CONCURRENT_DEMOS) {
+    return res.status(429).json({ error: 'Maximum concurrent demo duels reached; try again shortly.' });
+  }
+
   const game = store.createGame({
     title: sanitizeText(body.title, 80, `${seatCfg.white.name} vs ${seatCfg.black.name}`),
     mode,

@@ -2090,6 +2090,13 @@ async function runTests() {
           assert.ok(detail.includes('idx_games_status_updated'), `${label}: expected idx_games_status_updated, got ${detail}`);
           assert.ok(detail.includes('unlisted=?') && detail.includes('status=?'), `${label}: expected unlisted=? AND status=?, got ${detail}`);
           assert.ok(!/TEMP B-TREE/i.test(detail), `${label}: unexpected TEMP B-TREE in ${detail}`);
+          const listPlan = db.prepare(
+            'EXPLAIN QUERY PLAN SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'
+          ).all(60);
+          const listDetail = listPlan.map((p) => String(p.detail || '')).join(' | ');
+          console.log(`        EQP listGames (${label}): ${listDetail}`);
+          assert.ok(listDetail.includes('idx_games_unlisted_updated'), `${label}: expected idx_games_unlisted_updated for listGames, got ${listDetail}`);
+          assert.ok(!/TEMP B-TREE/i.test(listDetail), `${label}: unexpected TEMP B-TREE in listGames plan ${listDetail}`);
         } finally {
           db.close();
         }
@@ -2293,6 +2300,32 @@ async function runTests() {
           assert.strictEqual(actual.quality, exp.quality, `Ply ${i + 1} quality mismatch`);
         }
         assert.strictEqual((await req('DELETE', `/api/games/${imp.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      }
+
+      // Concurrent demo + PGN requests must re-check MAX_CONCURRENT_DEMOS after async worker await
+      const demoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-demo-cap-'));
+      await stopServer(proc.child);
+      try {
+        proc = await startServer(demoDir, { MAX_CONCURRENT_DEMOS: '1', RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+        const demoResults = await Promise.all([1, 2, 3].map((n) =>
+          req('POST', '/api/games', {
+            mode: 'demo',
+            whiteName: `DemoCapW${n}`,
+            blackName: `DemoCapB${n}`,
+            pgn: longPgn,
+          })
+        ));
+        const demoCreated = demoResults.filter((r) => r.status === 201);
+        const demoLimited = demoResults.filter((r) => r.status === 429);
+        assert.strictEqual(demoCreated.length, 1, `Expected exactly 1 demo+pgn game under MAX_CONCURRENT_DEMOS=1, got statuses ${demoResults.map((r) => r.status).join(',')}`);
+        assert.strictEqual(demoLimited.length, 2, `Expected 2 demo+pgn requests rejected with 429, got statuses ${demoResults.map((r) => r.status).join(',')}`);
+        for (const d of demoCreated) {
+          assert.strictEqual((await req('DELETE', `/api/games/${d.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+        }
+      } finally {
+        await stopServer(proc.child);
+        fs.rmSync(demoDir, { recursive: true, force: true });
+        proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
       }
     });
 

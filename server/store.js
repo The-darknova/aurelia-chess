@@ -342,6 +342,8 @@ class Store {
       this.db.exec('DROP INDEX IF EXISTS idx_games_status_updated');
       this.db.exec('CREATE INDEX idx_games_status_updated ON games (unlisted, status, updated_at_ms DESC)');
     }
+    // Keep unfiltered listGames (WHERE unlisted = 0 ORDER BY updated_at_ms DESC) free of TEMP B-TREE sorting
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_games_unlisted_updated ON games (unlisted, updated_at_ms DESC)');
     if (!cols.has('initial_fen')) {
       this.db.exec('ALTER TABLE games ADD COLUMN initial_fen TEXT');
     }
