@@ -98,6 +98,7 @@
       this.premoveSides = [];
       this.premove = null;
       this._cancelledPremoveOnRightDown = false;
+      this._activePromoCancel = null;
 
       this.fen = opts.fen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
       this.lastMove = null;
@@ -277,7 +278,7 @@
     setPremovesEnabled(val) {
       this.premovesEnabled = Boolean(val);
       if (!this.premovesEnabled) {
-        this.clearPremove();
+        this.clearPremove('cancelled');
         if (!this.interactive) {
           this.selectedSq = null;
           this.legalFromSelected = [];
@@ -305,10 +306,10 @@
       this.selectedSq = null;
       this.legalFromSelected = [];
       this.updateSquareHighlights();
-      this.onPremoveChange?.(this.premove);
+      this.onPremoveChange?.(this.premove, 'queued');
     }
 
-    clearPremove() {
+    clearPremove(reason = 'cancelled') {
       const had = Boolean(this.premove || (this.premoveMode && this.selectedSq));
       this.premove = null;
       if (!this.interactive) {
@@ -317,7 +318,7 @@
       }
       if (had) {
         this.updateSquareHighlights();
-        this.onPremoveChange?.(null);
+        this.onPremoveChange?.(null, reason);
       }
     }
 
@@ -982,10 +983,12 @@
     }
 
     hideOverlay() {
+      if (this._activePromoCancel) this._activePromoCancel();
       this.stage.querySelectorAll('.board-result-overlay, .promo-overlay').forEach((n) => n.remove());
     }
 
     askPromotion(color, returnSq = null) {
+      if (this._activePromoCancel) this._activePromoCancel();
       return new Promise((resolve) => {
         const promoLabels = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
         const div = document.createElement('div');
@@ -995,10 +998,15 @@
         picker.setAttribute('role', 'dialog');
         picker.setAttribute('aria-modal', 'true');
         picker.setAttribute('aria-label', 'Choose promotion piece');
+        const buttons = [];
+        let finished = false;
         const finish = (choice) => {
-          window.removeEventListener('keydown', onPromoKey);
+          if (finished) return;
+          finished = true;
+          this._activePromoCancel = null;
+          window.removeEventListener('keydown', onPromoKey, true);
           div.remove();
-          if (returnSq && this.squareEls[returnSq]) {
+          if (!this.destroyed && returnSq && this.squareEls[returnSq]) {
             this.setFocusedSquare(returnSq, true);
           }
           resolve(choice);
@@ -1008,10 +1016,23 @@
             e.preventDefault();
             e.stopPropagation();
             finish(null);
+            return;
+          }
+          if (e.key === 'Tab' && buttons.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            const idx = buttons.indexOf(document.activeElement);
+            if (e.shiftKey) {
+              const prev = idx <= 0 ? buttons.length - 1 : idx - 1;
+              buttons[prev].focus();
+            } else {
+              const next = idx === -1 || idx >= buttons.length - 1 ? 0 : idx + 1;
+              buttons[next].focus();
+            }
           }
         };
-        window.addEventListener('keydown', onPromoKey);
-        let firstBtn = null;
+        this._activePromoCancel = () => finish(null);
+        window.addEventListener('keydown', onPromoKey, true);
         ['q', 'r', 'b', 'n'].forEach((t) => {
           const btn = document.createElement('button');
           btn.className = 'promo-choice';
@@ -1019,7 +1040,7 @@
           btn.setAttribute('aria-label', `Promote to ${promoLabels[t]}`);
           btn.innerHTML = global.AureliaPieces.renderPieceSvg(color, t, this.pieceStyle);
           btn.addEventListener('click', () => finish(t));
-          if (!firstBtn) firstBtn = btn;
+          buttons.push(btn);
           picker.appendChild(btn);
         });
         div.appendChild(picker);
@@ -1027,7 +1048,7 @@
           if (e.target === div) finish(null);
         });
         this.stage.appendChild(div);
-        if (firstBtn) firstBtn.focus();
+        if (buttons[0]) buttons[0].focus();
       });
     }
 
@@ -1345,6 +1366,7 @@
 
     destroy() {
       this.destroyed = true;
+      if (this._activePromoCancel) this._activePromoCancel();
       if (this.rafId) { cancelAnimationFrame(this.rafId); this.rafId = null; }
       if (this.parallaxRaf) { cancelAnimationFrame(this.parallaxRaf); this.parallaxRaf = null; }
       this.resizeObserver?.disconnect();
