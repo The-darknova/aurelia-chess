@@ -329,7 +329,9 @@ enginePool.warmup(2); // Keep 2 lightweight workers warm for zero cold-start lat
 // Prune old finished/abandoned games on startup and hourly to bound SQLite growth
 try { store.pruneOldGames(); } catch (_) {}
 const pruneInterval = setInterval(() => {
-  try { store.pruneOldGames(); } catch (_) {}
+  try {
+    if (store.pruneOldGames() > 0) invalidateSitemapCache();
+  } catch (_) {}
 }, 3600_000);
 if (pruneInterval.unref) pruneInterval.unref();
 
@@ -693,6 +695,7 @@ function flagGameTimeout(game, timedOutSide, now = Date.now()) {
   game.pgn = buildGamePgn(game);
   store.save(game);
   store.recordResult(game);
+  invalidateSitemapCache();
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -846,6 +849,7 @@ function applyGameMove(game, moveInput, meta = {}) {
   store.appendMove(game, entry);
   if (game.status === 'finished') {
     store.recordResult(game);
+    invalidateSitemapCache();
   }
 
   const pub = buildPublicGame(game, false);
@@ -981,7 +985,7 @@ app.get('/api/games', rlRead, (req, res) => {
   res.json({ games: games.map(summarizeGame) });
 });
 
-app.post('/api/games', rlCreate, (req, res) => {
+app.post('/api/games', rlCreate, async (req, res) => {
   const body = req.body || {};
   const mode = ['agent_vs_engine', 'agent_vs_agent', 'human_vs_engine', 'human_vs_agent', 'demo'].includes(body.mode)
     ? body.mode
@@ -1076,9 +1080,11 @@ app.post('/api/games', rlCreate, (req, res) => {
     forceUnrated = true;
 
     const nowIso = new Date().toISOString();
-    let prevEval = evaluateFenFast(startFen);
+    const fensToEval = [startFen, ...verboseMoves.map((m) => m.after)];
+    const evals = await enginePool.evaluateFensAsync(fensToEval);
+    let prevEval = evals[0];
     importedHistory = verboseMoves.map((m, idx) => {
-      const evalCpWhite = evaluateFenFast(m.after);
+      const evalCpWhite = evals[idx + 1];
       const quality = classifyMoveQuality(prevEval, evalCpWhite, m.color);
       prevEval = evalCpWhite;
       return {
@@ -1251,7 +1257,9 @@ app.delete('/api/games/:id', rlMutate, (req, res) => {
   clearEngineTimer(gameId);
   responseCache.delete(`pub:${gameId}`);
   responseCache.delete(`state:${gameId}`);
+  invalidateGameHtmlCache(gameId);
   store.deleteGame(gameId);
+  if (!wasUnlisted) invalidateSitemapCache();
 
   // Notify subscribed WS and SSE clients before closing SSE streams
   broadcast(gameId, 'game:deleted', { id: gameId, deleted: true });
@@ -1473,6 +1481,7 @@ app.post('/api/games/:id/resign', rlMutate, (req, res) => {
   game.pgn = buildGamePgn(game);
   store.save(game);
   store.recordResult(game);
+  invalidateSitemapCache();
 
   const pub = buildPublicGame(game, false);
   broadcast(game.id, 'game:update', { game: pub });
@@ -1555,6 +1564,7 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
   store.save(game);
   if (game.status === 'finished') {
     store.recordResult(game);
+    invalidateSitemapCache();
   }
 
   const pub = buildPublicGame(game, false);
@@ -1852,6 +1862,43 @@ wss.on('connection', (ws, req) => {
 
 // ---------- Dynamic SEO Routes (/robots.txt, /sitemap.xml) & SPA HTML ----------
 const SITEMAP_GAME_LIMIT = 200;
+const DYNAMIC_CACHE_MAX = 128;
+const DYNAMIC_HTML_TTL_MS = Number(process.env.DYNAMIC_HTML_TTL_MS || 30_000);
+const SITEMAP_TTL_MS = Number(process.env.SITEMAP_TTL_MS || 30_000);
+const dynamicHtmlCache = new Map(); // cacheKey -> { version, raw, gzip, etag, expiresAt }
+const sitemapCache = new Map();     // baseUrl -> { version, raw, gzip, etag, expiresAt }
+let sitemapVersion = 1;
+
+function invalidateSitemapCache() {
+  sitemapVersion++;
+}
+
+function invalidateGameHtmlCache(gameId) {
+  const suffix = `:${gameId}`;
+  for (const key of dynamicHtmlCache.keys()) {
+    if (key.startsWith('html:game:') && key.endsWith(suffix)) {
+      dynamicHtmlCache.delete(key);
+    }
+  }
+}
+
+function lruGet(map, key) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  map.delete(key);
+  map.set(key, entry);
+  return entry;
+}
+
+function lruSet(map, key, entry, max = DYNAMIC_CACHE_MAX) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    map.delete(map.keys().next().value);
+  }
+  map.set(key, entry);
+}
+
 const SITEMAP_STATIC_ROUTES = [
   { path: '/', changefreq: 'daily', priority: '1.0' },
   { path: '/connect', changefreq: 'weekly', priority: '0.8' },
@@ -1905,8 +1952,11 @@ function getDynamicVaryHeader(includeEncoding = false) {
 function buildMatchMeta(game) {
   const whiteName = String(game.players?.white?.name || 'White').trim();
   const blackName = String(game.players?.black?.name || 'Black').trim();
-  const matchTitle = String(game.title || `${whiteName} vs ${blackName}`).trim();
-  const title = `${matchTitle}: ${whiteName} vs ${blackName} - Aurelia Chess`;
+  const matchup = `${whiteName} vs ${blackName}`;
+  const matchTitle = String(game.title || matchup).trim();
+  const title = matchTitle.toLowerCase() === matchup.toLowerCase()
+    ? `${matchup} - Aurelia Chess`
+    : `${matchTitle}: ${matchup} - Aurelia Chess`;
 
   const plyCount = Array.isArray(game.moveHistory) ? game.moveHistory.length : (Number(game.moveCount) || 0);
   const tcLabel = game.timeControl?.label ? ` (${game.timeControl.label})` : '';
@@ -1987,30 +2037,46 @@ function renderSpaHtml(req, { game = null, canonicalPath = null, is404 = false }
   return html;
 }
 
-function sendDynamicHtml(req, res, html, statusCode = 200, { allow304 = true } = {}) {
-  const buf = Buffer.from(html, 'utf8');
-  const etag = `"${crypto.createHash('sha256').update(buf).digest('base64url').slice(0, 16)}"`;
-  if (allow304 && statusCode === 200 && req.headers['if-none-match'] === etag) {
+function sendDynamicHtml(req, res, { cacheKey, version, buildHtml, statusCode = 200, allow304 = true }) {
+  const now = Date.now();
+  let entry = lruGet(dynamicHtmlCache, cacheKey);
+  if (!entry || entry.version !== version || entry.expiresAt <= now) {
+    const raw = Buffer.from(buildHtml(), 'utf8');
+    const etag = `"${crypto.createHash('sha256').update(raw).digest('base64url').slice(0, 16)}"`;
+    const gz = zlib.gzipSync(raw, { level: 4 });
+    entry = {
+      version,
+      raw,
+      gzip: gz.length < raw.length ? gz : null,
+      etag,
+      expiresAt: now + DYNAMIC_HTML_TTL_MS,
+    };
+    lruSet(dynamicHtmlCache, cacheKey, entry);
+  }
+
+  if (allow304 && statusCode === 200 && req.headers['if-none-match'] === entry.etag) {
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+    res.setHeader('Vary', getDynamicVaryHeader(true));
     res.status(304).end();
     return;
   }
 
   res.status(statusCode);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  if (statusCode === 200) res.setHeader('ETag', etag);
+  if (statusCode === 200) res.setHeader('ETag', entry.etag);
   res.setHeader('Cache-Control', 'no-cache, must-revalidate');
   res.setHeader('CDN-Cache-Control', 'no-store');
   res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
   res.setHeader('Vary', getDynamicVaryHeader(true));
 
-  let payload = buf;
+  let payload = entry.raw;
   const acceptEnc = String(req.headers['accept-encoding'] || '');
-  if (acceptEnc.includes('gzip')) {
-    const gz = zlib.gzipSync(buf, { level: 4 });
-    if (gz.length < buf.length) {
-      res.setHeader('Content-Encoding', 'gzip');
-      payload = gz;
-    }
+  if (acceptEnc.includes('gzip') && entry.gzip) {
+    res.setHeader('Content-Encoding', 'gzip');
+    payload = entry.gzip;
   }
   res.setHeader('Content-Length', payload.length);
   if (req.method === 'HEAD') {
@@ -2021,7 +2087,7 @@ function sendDynamicHtml(req, res, html, statusCode = 200, { allow304 = true } =
 }
 
 // Register dynamic /robots.txt and /sitemap.xml BEFORE staticCache and express.static
-app.get('/robots.txt', (req, res) => {
+app.get('/robots.txt', rlRead, (req, res) => {
   const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
   const body = `${ROBOTS_BASE_LINES}\nSitemap: ${baseUrl}/sitemap.xml\n`;
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -2032,41 +2098,86 @@ app.get('/robots.txt', (req, res) => {
   res.send(body);
 });
 
-app.get('/sitemap.xml', (req, res) => {
+app.get('/sitemap.xml', rlRead, (req, res) => {
   const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
-  const entries = [];
-  for (const route of SITEMAP_STATIC_ROUTES) {
-    entries.push(
-      `  <url>\n    <loc>${escapeXml(`${baseUrl}${route.path}`)}</loc>\n    <changefreq>${route.changefreq}</changefreq>\n    <priority>${route.priority}</priority>\n  </url>`
-    );
+  const now = Date.now();
+  let entry = lruGet(sitemapCache, baseUrl);
+  if (!entry || entry.version !== sitemapVersion || entry.expiresAt <= now) {
+    const entries = [];
+    for (const route of SITEMAP_STATIC_ROUTES) {
+      entries.push(
+        `  <url>\n    <loc>${escapeXml(`${baseUrl}${route.path}`)}</loc>\n    <changefreq>${route.changefreq}</changefreq>\n    <priority>${route.priority}</priority>\n  </url>`
+      );
+    }
+
+    const finishedGames = store.listGames(SITEMAP_GAME_LIMIT, 'finished');
+    for (const game of finishedGames) {
+      if (!game || game.unlisted || game.status !== 'finished' || !game.id) continue;
+      const loc = escapeXml(`${baseUrl}/game/${encodeURIComponent(game.id)}`);
+      const ts = Date.parse(game.updatedAt || '');
+      const lastmodLine = Number.isFinite(ts)
+        ? `\n    <lastmod>${escapeXml(new Date(ts).toISOString())}</lastmod>`
+        : '';
+      entries.push(
+        `  <url>\n    <loc>${loc}</loc>${lastmodLine}\n    <changefreq>monthly</changefreq>\n    <priority>0.5</priority>\n  </url>`
+      );
+    }
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.join('\n')}\n</urlset>\n`;
+    const raw = Buffer.from(xml, 'utf8');
+    const etag = `"${crypto.createHash('sha256').update(raw).digest('base64url').slice(0, 16)}"`;
+    const gz = zlib.gzipSync(raw, { level: 4 });
+    entry = {
+      version: sitemapVersion,
+      raw,
+      gzip: gz.length < raw.length ? gz : null,
+      etag,
+      expiresAt: now + SITEMAP_TTL_MS,
+    };
+    lruSet(sitemapCache, baseUrl, entry);
   }
 
-  const finishedGames = store.listGames(SITEMAP_GAME_LIMIT, 'finished');
-  for (const game of finishedGames) {
-    if (!game || game.unlisted || game.status !== 'finished' || !game.id) continue;
-    const loc = escapeXml(`${baseUrl}/game/${encodeURIComponent(game.id)}`);
-    const ts = Date.parse(game.updatedAt || '');
-    const lastmodLine = Number.isFinite(ts)
-      ? `\n    <lastmod>${escapeXml(new Date(ts).toISOString())}</lastmod>`
-      : '';
-    entries.push(
-      `  <url>\n    <loc>${loc}</loc>${lastmodLine}\n    <changefreq>monthly</changefreq>\n    <priority>0.5</priority>\n  </url>`
-    );
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+    res.setHeader('Vary', getDynamicVaryHeader(true));
+    res.status(304).end();
+    return;
   }
 
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.join('\n')}\n</urlset>\n`;
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('ETag', entry.etag);
   res.setHeader('Cache-Control', 'no-cache, must-revalidate');
   res.setHeader('CDN-Cache-Control', 'no-store');
   res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
-  res.setHeader('Vary', getDynamicVaryHeader(false));
-  res.send(xml);
+  res.setHeader('Vary', getDynamicVaryHeader(true));
+
+  let payload = entry.raw;
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (acceptEnc.includes('gzip') && entry.gzip) {
+    res.setHeader('Content-Encoding', 'gzip');
+    payload = entry.gzip;
+  }
+  res.setHeader('Content-Length', payload.length);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(payload);
 });
 
 // Serve homepage dynamically so og:image, twitter:image, og:url, and canonical are absolute
-app.get(['/', '/index.html'], (req, res) => {
-  const html = renderSpaHtml(req, { canonicalPath: '/' });
-  sendDynamicHtml(req, res, html, 200, { allow304: true });
+app.get(['/', '/index.html'], rlRead, (req, res) => {
+  const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
+  sendDynamicHtml(req, res, {
+    cacheKey: `html:static:${baseUrl}:/`,
+    version: '/',
+    buildHtml: () => renderSpaHtml(req, { canonicalPath: '/' }),
+    statusCode: 200,
+    allow304: true,
+  });
 });
 
 // ---------- Static Frontend & SPA Routing (Pre-compressed in-memory cache) ----------
@@ -2101,38 +2212,71 @@ app.use((req, res, next) => {
     return res.status(404).type('text/plain; charset=utf-8').send('Not found');
   }
 
-  const gameMatch = GAME_ROUTE_RE.exec(req.path);
-  if (gameMatch) {
-    let decodedId = null;
-    try {
-      decodedId = decodeURIComponent(gameMatch[1]);
-    } catch (_) {
-      decodedId = null;
+  return rlRead(req, res, () => {
+    const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
+    const gameMatch = GAME_ROUTE_RE.exec(req.path);
+    if (gameMatch) {
+      let decodedId = null;
+      try {
+        decodedId = decodeURIComponent(gameMatch[1]);
+      } catch (_) {
+        decodedId = null;
+      }
+      let game = decodedId && !decodedId.includes('/') ? store.getGame(decodedId) : null;
+      if (!game) {
+        // Unknown game ID: return HTTP 404 with generic SPA shell (never 304)
+        return sendDynamicHtml(req, res, {
+          cacheKey: `html:404:${baseUrl}`,
+          version: '404',
+          buildHtml: () => renderSpaHtml(req, { is404: true }),
+          statusCode: 404,
+          allow304: false,
+        });
+      }
+      const timedOutGame = checkActiveTimeout(game);
+      if (timedOutGame) {
+        game = store.getGame(game.id) || {
+          ...timedOutGame,
+          unlisted: game.unlisted,
+          updatedAtMs: game.updatedAtMs,
+        };
+      }
+      const canonicalPath = game.unlisted ? null : `/game/${encodeURIComponent(game.id)}`;
+      const plyCount = Array.isArray(game.moveHistory) ? game.moveHistory.length : (Number(game.moveCount) || 0);
+      const version = `${game.status}:${game.updatedAtMs || game.updatedAt || ''}:${plyCount}:${game.result || ''}:${game.endReason || ''}:${game.unlisted ? 1 : 0}`;
+      return sendDynamicHtml(req, res, {
+        cacheKey: `html:game:${baseUrl}:${game.id}`,
+        version,
+        buildHtml: () => renderSpaHtml(req, { game, canonicalPath, is404: false }),
+        statusCode: 200,
+        allow304: true,
+      });
     }
-    const game = decodedId && !decodedId.includes('/') ? store.getGame(decodedId) : null;
-    if (!game) {
-      // Unknown game ID: return HTTP 404 with generic SPA shell (never 304)
-      const html = renderSpaHtml(req, { is404: true });
-      return sendDynamicHtml(req, res, html, 404, { allow304: false });
+
+    const isKnownRoute = SPA_ROUTE_RE.test(req.path);
+    if (isKnownRoute) {
+      return sendDynamicHtml(req, res, {
+        cacheKey: `html:static:${baseUrl}:${req.path}`,
+        version: req.path,
+        buildHtml: () => renderSpaHtml(req, { canonicalPath: req.path }),
+        statusCode: 200,
+        allow304: true,
+      });
     }
-    const canonicalPath = game.unlisted ? null : `/game/${encodeURIComponent(game.id)}`;
-    const html = renderSpaHtml(req, { game, canonicalPath, is404: false });
-    return sendDynamicHtml(req, res, html, 200, { allow304: true });
-  }
 
-  const isKnownRoute = SPA_ROUTE_RE.test(req.path);
-  if (isKnownRoute) {
-    const html = renderSpaHtml(req, { canonicalPath: req.path });
-    return sendDynamicHtml(req, res, html, 200, { allow304: true });
-  }
+    if (ASSET_EXT_RE.test(req.path)) {
+      return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+    }
 
-  if (ASSET_EXT_RE.test(req.path)) {
-    return res.status(404).type('text/plain; charset=utf-8').send('Not found');
-  }
-
-  // Unknown non-asset route: return HTTP 404 with SPA shell (never 304) so client renders 404 view
-  const html = renderSpaHtml(req, { is404: true });
-  sendDynamicHtml(req, res, html, 404, { allow304: false });
+    // Unknown non-asset route: return HTTP 404 with SPA shell (never 304) so client renders 404 view
+    sendDynamicHtml(req, res, {
+      cacheKey: `html:404:${baseUrl}`,
+      version: '404',
+      buildHtml: () => renderSpaHtml(req, { is404: true }),
+      statusCode: 404,
+      allow304: false,
+    });
+  });
 });
 
 // Clean JSON error handler (prevents Express HTML stack trace leaks on 400/413)
