@@ -1467,6 +1467,7 @@ app.post('/api/games/:id/resign', rlMutate, (req, res) => {
   game.winner = winner;
   game.result = winner === 'white' ? '1-0' : '0-1';
   game.endReason = 'resignation';
+  game.drawOffer = null;
   game.clocks.lastTickAt = null;
   game.updatedAt = new Date().toISOString();
   game.updatedAtMs = Date.now();
