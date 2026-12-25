@@ -561,7 +561,7 @@ async function runTests() {
       const afterE5 = (await req('POST', `/api/games/${gPost.id}/move`, { move: 'e5' }, { 'x-seat-token': gPost.blackToken })).data.game;
       assert.strictEqual(afterE5.moveCount, 2);
 
-      // Also prepare a game for the active timeout sweeper test
+      // Also prepare games for the active timeout sweeper and expired-clock takeback guard
       const gSweep = (await req('POST', '/api/games', {
         mode: 'agent_vs_agent',
         whiteName: 'SweepW',
@@ -570,6 +570,15 @@ async function runTests() {
       })).data;
       assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd4' }, { 'x-seat-token': gSweep.whiteToken })).status, 200);
       assert.strictEqual((await req('POST', `/api/games/${gSweep.id}/move`, { move: 'd5' }, { 'x-seat-token': gSweep.blackToken })).status, 200);
+
+      const gTbExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'TbExpW',
+        blackName: 'TbExpB',
+        timeControl: 'bullet',
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c4' }, { 'x-seat-token': gTbExp.whiteToken })).status, 200);
+      assert.strictEqual((await req('POST', `/api/games/${gTbExp.id}/move`, { move: 'c5' }, { 'x-seat-token': gTbExp.blackToken })).status, 200);
 
       await stopServer(proc.child);
       const db = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
@@ -589,6 +598,23 @@ async function runTests() {
       assert.strictEqual(postFlag.data.game.fen, afterE5.fen);
       assert.ok(!postFlag.data.game.pgn.includes('Nf3'));
       assert.ok(postFlag.data.game.pgn.includes('0-1'));
+
+      // Expired-clock takeback must return 400 and flag the game instead of erasing timeout
+      await stopServer(proc.child);
+      const dbTb = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const expiredTb = JSON.stringify({ white: 100, black: 60000, lastTickAt: Date.now() - 2000 });
+      dbTb.prepare('UPDATE games SET clocks_json = ? WHERE id = ?').run(expiredTb, gTbExp.id);
+      dbTb.close();
+
+      proc = await startServer(tmpDir);
+      const tbExp = await req('POST', `/api/games/${gTbExp.id}/takeback`, {}, { 'x-seat-token': gTbExp.whiteToken });
+      assert.strictEqual(tbExp.status, 400);
+      assert.strictEqual(tbExp.data.endReason, 'timeout');
+      assert.strictEqual(tbExp.data.game.status, 'finished');
+      assert.strictEqual(tbExp.data.game.winner, 'black');
+      assert.strictEqual(tbExp.data.game.result, '0-1');
+      assert.strictEqual(tbExp.data.game.moveCount, 2, 'Expired-clock takeback must not rewind moves');
+      assert.strictEqual(tbExp.data.game.clocks.white, 0);
 
       // Active timeout sweeper flags expired game even with zero incoming moves
       await stopServer(proc.child);

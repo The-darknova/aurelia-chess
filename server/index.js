@@ -1364,6 +1364,15 @@ app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   if (!admin && !role) {
     return res.status(token ? 403 : 401).json({ error: token ? 'Invalid seat or creator token' : 'Seat or creator token required for takeback' });
   }
+  const timedOutGame = checkActiveTimeout(game);
+  if (timedOutGame) {
+    return res.status(400).json({
+      error: 'Cannot take back moves after clock expired',
+      result: timedOutGame.result,
+      endReason: timedOutGame.endReason,
+      game: timedOutGame,
+    });
+  }
   clearEngineTimer(game.id);
 
   // If playing vs engine, pop 2 plies if possible so it's the non-engine player's turn again
