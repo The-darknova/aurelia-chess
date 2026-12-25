@@ -17,6 +17,15 @@
 
   const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 
+  const PIECE_NAMES = {
+    k: 'King',
+    q: 'Queen',
+    r: 'Rook',
+    b: 'Bishop',
+    n: 'Knight',
+    p: 'Pawn',
+  };
+
   const CAMERA_TILTS = {
     '3d': 24,
     'low': 36,
@@ -97,6 +106,7 @@
       this.evalCpWhite = 0;
 
       this.selectedSq = null;
+      this.focusedSq = this.flipped ? 'e7' : 'e2';
       this.legalFromSelected = [];
       this.annotations = [];
       this.rightDragStart = null;
@@ -147,25 +157,32 @@
 
       this.tableShadow = document.createElement('div');
       this.tableShadow.className = 'board-table-shadow';
+      this.tableShadow.setAttribute('aria-hidden', 'true');
 
       this.shell = document.createElement('div');
       this.shell.className = 'board-shell';
 
       this.slabEdge = document.createElement('div');
       this.slabEdge.className = 'board-slab-edge';
+      this.slabEdge.setAttribute('aria-hidden', 'true');
 
       this.grid = document.createElement('div');
       this.grid.className = 'board-grid';
+      this.grid.setAttribute('role', 'grid');
+      this.grid.setAttribute('aria-label', 'Chessboard');
 
       this.piecesLayer = document.createElement('div');
       this.piecesLayer.className = 'pieces-layer';
+      this.piecesLayer.setAttribute('aria-hidden', 'true');
 
       this.annotationsSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       this.annotationsSvg.setAttribute('class', 'annotations-layer');
       this.annotationsSvg.setAttribute('viewBox', '0 0 800 800');
+      this.annotationsSvg.setAttribute('aria-hidden', 'true');
 
       this.fxCanvas = document.createElement('canvas');
       this.fxCanvas.className = 'fx-canvas';
+      this.fxCanvas.setAttribute('aria-hidden', 'true');
 
       this.shell.append(this.grid, this.piecesLayer, this.annotationsSvg, this.fxCanvas, this.slabEdge);
       this.stage.append(this.tableShadow, this.shell);
@@ -232,6 +249,7 @@
     }
 
     setFlipped(val) {
+      const hadFocus = this.grid.contains(document.activeElement);
       this.flipped = Boolean(val);
       this.renderSquares();
       for (const [sq, node] of this.pieceEls.entries()) {
@@ -239,6 +257,9 @@
       }
       this.renderAnnotations();
       this.updateEvalBar(this.evalCpWhite);
+      if (hadFocus && this.squareEls[this.focusedSq]) {
+        this.squareEls[this.focusedSq].focus();
+      }
     }
 
     setInteractive(val, allowedSides = null) {
@@ -248,6 +269,8 @@
         this.selectedSq = null;
         this.legalFromSelected = [];
         this.updateSquareHighlights();
+      } else {
+        this.updateSquareAriaLabels();
       }
     }
 
@@ -259,8 +282,10 @@
           this.selectedSq = null;
           this.legalFromSelected = [];
           this.updateSquareHighlights();
+          return;
         }
       }
+      this.updateSquareAriaLabels();
     }
 
     setPremoveMode(val, sides = null) {
@@ -270,6 +295,8 @@
         this.selectedSq = null;
         this.legalFromSelected = [];
         this.updateSquareHighlights();
+      } else {
+        this.updateSquareAriaLabels();
       }
     }
 
@@ -366,37 +393,97 @@
         this.evalLabelTop.textContent = this.flipped ? '' : text;
         this.evalLabelBottom.textContent = this.flipped ? text : '';
       }
+      this.evalBar.setAttribute('role', 'img');
+      this.evalBar.setAttribute('aria-label', isMate ? `Evaluation mate advantage for ${cpWhite >= 0 ? 'White' : 'Black'}` : `Evaluation ${text} pawns`);
+    }
+
+    squareAriaLabel(sq, legalTargets = null, turnColor = null) {
+      const piece = this.currentMap[sq];
+      const pieceDesc = piece
+        ? `${piece.color === 'w' ? 'White' : 'Black'} ${PIECE_NAMES[piece.type] || 'Piece'}`
+        : 'empty';
+      const parts = [`${sq}, ${pieceDesc}`];
+      const inPremove = !this.interactive && this.premoveMode && this.premovesEnabled;
+      if (this.premove) {
+        if (this.premove.from === sq) parts.push('premove source');
+        else if (this.premove.to === sq) parts.push('premove target');
+      }
+      if (this.selectedSq === sq) {
+        parts.push('selected');
+      } else if (legalTargets ? legalTargets.has(sq) : (this.selectedSq && this.legalFromSelected.some((m) => m.to === sq))) {
+        parts.push(inPremove ? 'candidate premove' : 'legal move');
+      }
+      const activeTurn = turnColor || (this.fen.split(' ')[1] || 'w');
+      if ((this.inCheck || this.isCheckmate) && piece && piece.type === 'k' && piece.color === activeTurn) {
+        parts.push(this.isCheckmate ? 'checkmate' : 'in check');
+      }
+      return parts.join(', ');
+    }
+
+    updateSquareAriaLabels() {
+      const legalTargets = this.selectedSq ? new Set(this.legalFromSelected.map((m) => m.to)) : null;
+      const turnColor = this.fen.split(' ')[1] || 'w';
+      const canSelect = this.interactive || (this.premoveMode && this.premovesEnabled);
+      for (const [sq, el] of Object.entries(this.squareEls)) {
+        el.setAttribute('aria-label', this.squareAriaLabel(sq, legalTargets, turnColor));
+        if (canSelect) {
+          el.setAttribute('aria-selected', this.selectedSq === sq ? 'true' : 'false');
+        } else {
+          el.removeAttribute('aria-selected');
+        }
+      }
+    }
+
+    setFocusedSquare(sq, moveFocus = false) {
+      if (!sq || !this.squareEls[sq]) return;
+      if (this.focusedSq && this.squareEls[this.focusedSq]) {
+        this.squareEls[this.focusedSq].setAttribute('tabindex', '-1');
+      }
+      this.focusedSq = sq;
+      const el = this.squareEls[sq];
+      el.setAttribute('tabindex', '0');
+      if (moveFocus) el.focus();
     }
 
     renderSquares() {
       this.grid.innerHTML = '';
       this.squareEls = {};
       this.dirtySquares.clear();
+      if (!this.focusedSq) this.focusedSq = this.flipped ? 'e7' : 'e2';
       const frag = document.createDocumentFragment();
       for (let r = 0; r < 8; r++) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'board-row';
+        rowEl.setAttribute('role', 'row');
         for (let c = 0; c < 8; c++) {
           const sq = coordsToSq(c, r, this.flipped);
           const isLight = (r + c) % 2 === 0;
           const el = document.createElement('div');
           el.className = `square ${isLight ? 'light' : 'dark'}`;
           el.dataset.sq = sq;
+          el.setAttribute('role', 'gridcell');
+          el.setAttribute('tabindex', sq === this.focusedSq ? '0' : '-1');
+          el.setAttribute('aria-label', this.squareAriaLabel(sq));
 
           if (c === 0) {
             const rankLbl = document.createElement('span');
             rankLbl.className = 'coord-rank';
+            rankLbl.setAttribute('aria-hidden', 'true');
             rankLbl.textContent = sq[1];
             el.appendChild(rankLbl);
           }
           if (r === 7) {
             const fileLbl = document.createElement('span');
             fileLbl.className = 'coord-file';
+            fileLbl.setAttribute('aria-hidden', 'true');
             fileLbl.textContent = sq[0];
             el.appendChild(fileLbl);
           }
 
-          frag.appendChild(el);
+          rowEl.appendChild(el);
           this.squareEls[sq] = el;
         }
+        frag.appendChild(rowEl);
       }
       this.grid.appendChild(frag);
       this.updateSquareHighlights();
@@ -462,6 +549,7 @@
           this.dirtySquares.add(m.to);
         }
       }
+      this.updateSquareAriaLabels();
     }
 
     positionEl(el, sq) {
@@ -618,6 +706,7 @@
       }
 
       this.currentMap = nextMap;
+      this.updateSquareAriaLabels();
 
       // Dramatic king topple on checkmate
       if (this.isCheckmate) {
@@ -896,27 +985,49 @@
       this.stage.querySelectorAll('.board-result-overlay, .promo-overlay').forEach((n) => n.remove());
     }
 
-    askPromotion(color) {
+    askPromotion(color, returnSq = null) {
       return new Promise((resolve) => {
+        const promoLabels = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
         const div = document.createElement('div');
         div.className = 'promo-overlay';
         const picker = document.createElement('div');
         picker.className = 'promo-picker';
+        picker.setAttribute('role', 'dialog');
+        picker.setAttribute('aria-modal', 'true');
+        picker.setAttribute('aria-label', 'Choose promotion piece');
+        const finish = (choice) => {
+          window.removeEventListener('keydown', onPromoKey);
+          div.remove();
+          if (returnSq && this.squareEls[returnSq]) {
+            this.setFocusedSquare(returnSq, true);
+          }
+          resolve(choice);
+        };
+        const onPromoKey = (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            finish(null);
+          }
+        };
+        window.addEventListener('keydown', onPromoKey);
+        let firstBtn = null;
         ['q', 'r', 'b', 'n'].forEach((t) => {
           const btn = document.createElement('button');
           btn.className = 'promo-choice';
+          btn.setAttribute('type', 'button');
+          btn.setAttribute('aria-label', `Promote to ${promoLabels[t]}`);
           btn.innerHTML = global.AureliaPieces.renderPieceSvg(color, t, this.pieceStyle);
-          btn.addEventListener('click', () => {
-            div.remove();
-            resolve(t);
-          });
+          btn.addEventListener('click', () => finish(t));
+          if (!firstBtn) firstBtn = btn;
           picker.appendChild(btn);
         });
         div.appendChild(picker);
         div.addEventListener('click', (e) => {
-          if (e.target === div) { div.remove(); resolve(null); }
+          if (e.target === div) finish(null);
         });
         this.stage.appendChild(div);
+        if (firstBtn) firstBtn.focus();
       });
     }
 
@@ -941,7 +1052,7 @@
       let chosen = candidates[0];
       if (candidates.some((m) => m.promotion)) {
         const turnColor = this.fen.split(' ')[1] || 'w';
-        const promo = await this.askPromotion(turnColor);
+        const promo = await this.askPromotion(turnColor, to);
         if (!promo) return false;
         chosen = candidates.find((m) => m.promotion === promo) || candidates[0];
       }
@@ -995,6 +1106,7 @@
           return;
         }
 
+        this.setFocusedSquare(sq, false);
         this.clearAnnotations();
         const inPremove = !this.interactive && this.premoveMode && this.premovesEnabled;
         if (!this.interactive && !inPremove) return;
@@ -1127,12 +1239,108 @@
         this.positionEl(el, fromSq);
       };
 
+      this._onGridKeyDown = (e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const sq = (e.target && e.target.dataset && e.target.dataset.sq) || this.focusedSq;
+        if (!sq || !this.squareEls[sq]) return;
+
+        const { col, row } = sqToCoords(sq, this.flipped);
+        let nextCol = col;
+        let nextRow = row;
+        let moved = false;
+
+        if (e.key === 'ArrowUp') {
+          nextRow = Math.max(0, row - 1);
+          moved = true;
+        } else if (e.key === 'ArrowDown') {
+          nextRow = Math.min(7, row + 1);
+          moved = true;
+        } else if (e.key === 'ArrowLeft') {
+          nextCol = Math.max(0, col - 1);
+          moved = true;
+        } else if (e.key === 'ArrowRight') {
+          nextCol = Math.min(7, col + 1);
+          moved = true;
+        } else if (e.key === 'Home') {
+          nextCol = 0;
+          moved = true;
+        } else if (e.key === 'End') {
+          nextCol = 7;
+          moved = true;
+        } else if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.clearAnnotations();
+          const inPremove = !this.interactive && this.premoveMode && this.premovesEnabled;
+          if (!this.interactive && !inPremove) return;
+
+          if (this.selectedSq && this.legalFromSelected.some((m) => m.to === sq)) {
+            if (inPremove) {
+              const mover = this.currentMap[this.selectedSq];
+              const isPromo = mover && mover.type === 'p' && (sq[1] === '8' || sq[1] === '1');
+              this.setPremove({ from: this.selectedSq, to: sq, promotion: isPromo ? 'q' : undefined });
+              global.AureliaSound?.playSelect();
+            } else {
+              this.attemptMove(this.selectedSq, sq);
+            }
+            return;
+          }
+          if (this.selectedSq === sq) {
+            this.selectedSq = null;
+            this.legalFromSelected = [];
+            this.updateSquareHighlights();
+            return;
+          }
+          const turnColor = this.fen.split(' ')[1] || 'w';
+          const piece = this.currentMap[sq];
+          const selectable = inPremove
+            ? (piece && this.premoveSides.includes(piece.color))
+            : (piece && piece.color === turnColor && this.allowedSides.includes(turnColor));
+          if (selectable) {
+            this.selectedSq = sq;
+            this.legalFromSelected = inPremove
+              ? this.getPremoveTargets(sq, piece)
+              : this.getLegalMoves(sq);
+            this.updateSquareHighlights();
+            global.AureliaSound?.playSelect();
+          } else {
+            if (inPremove && this.premove) {
+              this.clearPremove();
+            }
+            if (this.selectedSq) {
+              this.selectedSq = null;
+              this.legalFromSelected = [];
+              this.updateSquareHighlights();
+            }
+          }
+          return;
+        } else if (e.key === 'Escape') {
+          if (this.selectedSq || this.premove) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.selectedSq = null;
+            this.legalFromSelected = [];
+            if (this.premove) this.clearPremove();
+            else this.updateSquareHighlights();
+          }
+          return;
+        }
+
+        if (moved) {
+          e.preventDefault();
+          e.stopPropagation();
+          const nextSq = coordsToSq(nextCol, nextRow, this.flipped);
+          if (nextSq) this.setFocusedSquare(nextSq, true);
+        }
+      };
+
       this.stage.addEventListener('pointermove', this._onStagePointerMove);
       this.stage.addEventListener('pointerleave', this._onStagePointerLeave);
       this.shell.addEventListener('contextmenu', this._onContextMenu);
       this.shell.addEventListener('pointerdown', this._onPointerDown);
       this.shell.addEventListener('pointermove', this._onPointerMove);
       this.shell.addEventListener('pointerup', this._onPointerUp);
+      this.grid.addEventListener('keydown', this._onGridKeyDown);
     }
 
     destroy() {
@@ -1146,6 +1354,7 @@
       this.shell.removeEventListener('pointerdown', this._onPointerDown);
       this.shell.removeEventListener('pointermove', this._onPointerMove);
       this.shell.removeEventListener('pointerup', this._onPointerUp);
+      this.grid.removeEventListener('keydown', this._onGridKeyDown);
       this.pieceEls.clear();
       this.particles.length = 0;
     }
