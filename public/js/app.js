@@ -824,8 +824,9 @@
         }
       },
       onAnnotate: (list) => {
-        if (ws && ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, annotations: list }));
+        const token = pickSeatToken(game);
+        if (token && ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'annotate', gameId: game.id, token, annotations: list }));
         }
       },
     });

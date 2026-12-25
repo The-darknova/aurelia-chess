@@ -24,6 +24,7 @@ const WebSocket = require('ws');
 
 const { chooseBestMove, evaluateFenFast } = require('../server/engine');
 const { buildGamePgn } = require('../server/store');
+const { getTrustedClientIp } = require('../server/security');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = Number(process.env.TEST_PORT || 3864);
@@ -124,16 +125,66 @@ async function runTests() {
   try {
     proc = await startServer(tmpDir);
 
-    // 2. Security headers & strict CSP
-    await step('Security headers, strict CSP, and hidden x-powered-by', async () => {
+    // 2. Security headers, HSTS, scoped CORS & strict CSP
+    await step('Security headers, HSTS, scoped CORS, strict CSP, and hidden x-powered-by', async () => {
       const root = await req('GET', '/');
       assert.strictEqual(root.status, 200);
       assert.strictEqual(root.headers['x-powered-by'], undefined);
       assert.strictEqual(root.headers['x-content-type-options'], 'nosniff');
       assert.strictEqual(root.headers['x-frame-options'], 'DENY');
       assert.strictEqual(root.headers['referrer-policy'], 'no-referrer');
-      assert.ok(root.headers['content-security-policy'].includes("script-src 'self'"));
-      assert.ok(!root.headers['content-security-policy'].includes("script-src 'self' 'unsafe-inline'"));
+      assert.strictEqual(root.headers['strict-transport-security'], undefined);
+      assert.strictEqual(root.headers['access-control-allow-origin'], undefined);
+
+      const cspMap = new Map(
+        root.headers['content-security-policy']
+          .split(';')
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .map((part) => {
+            const idx = part.indexOf(' ');
+            return idx === -1 ? [part, ''] : [part.slice(0, idx), part.slice(idx + 1)];
+          })
+      );
+      assert.strictEqual(cspMap.get('default-src'), "'self'");
+      assert.strictEqual(cspMap.get('script-src'), "'self' https://static.cloudflareinsights.com");
+      assert.ok(!cspMap.get('script-src').includes("'unsafe-inline'"));
+      assert.ok(!cspMap.get('script-src').includes("'unsafe-eval'"));
+      assert.strictEqual(cspMap.get('connect-src'), "'self' ws: wss: https://cloudflareinsights.com");
+      assert.strictEqual(cspMap.get('img-src'), "'self' data:");
+      assert.strictEqual(cspMap.get('frame-ancestors'), "'none'");
+      assert.strictEqual(cspMap.get('base-uri'), "'self'");
+      assert.strictEqual(cspMap.get('form-action'), "'self'");
+
+      // HSTS emitted when behind HTTPS (X-Forwarded-Proto: https)
+      const httpsRoot = await req('GET', '/', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(httpsRoot.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+      const httpsApi = await req('GET', '/api/health', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(httpsApi.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+
+      // CORS disabled on HTML pages, enabled on /api and /agents.md (including OPTIONS preflight)
+      for (const htmlRoute of ['/connect', '/rankings', '/history', '/game/opera1858']) {
+        const htmlRes = await req('GET', htmlRoute);
+        assert.strictEqual(htmlRes.status, 200);
+        assert.strictEqual(htmlRes.headers['access-control-allow-origin'], undefined, `Unexpected CORS on ${htmlRoute}`);
+      }
+      for (const apiRoute of ['/api/health', '/api/games', '/api/openapi.json', '/agents.md']) {
+        const apiRes = await req('GET', apiRoute);
+        assert.strictEqual(apiRes.status, 200);
+        assert.strictEqual(apiRes.headers['access-control-allow-origin'], '*', `Missing CORS on ${apiRoute}`);
+      }
+      const apiPrefixMiss = await req('GET', '/api-not-api');
+      assert.strictEqual(apiPrefixMiss.headers['access-control-allow-origin'], undefined);
+      const optApi = await req('OPTIONS', '/api/games', null, {
+        Origin: 'https://example.org',
+        'Access-Control-Request-Method': 'POST',
+      });
+      assert.strictEqual(optApi.headers['access-control-allow-origin'], '*');
+      const optAgents = await req('OPTIONS', '/agents.md', null, {
+        Origin: 'https://example.org',
+        'Access-Control-Request-Method': 'GET',
+      });
+      assert.strictEqual(optAgents.headers['access-control-allow-origin'], '*');
     });
 
     // 3. Content-hashed static assets + Cloudflare CDN headers
@@ -238,41 +289,92 @@ async function runTests() {
       persistId = p.data.id;
     });
 
-    // 6. WebSocket move auth + annotation sanitization
-    await step('WebSocket move token enforcement and annotation sanitization', async () => {
-      const gWs = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'WsW', blackName: 'WsB' })).data;
-      await new Promise((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gWs.id}`);
-        const seen = [];
-        ws.on('open', () => {
-          ws.send(JSON.stringify({ type: 'move', gameId: gWs.id, move: 'e4' }));
-          ws.send(JSON.stringify({
-            type: 'annotate',
-            gameId: gWs.id,
-            annotations: [
-              { type: 'arrow', from: 'e2', to: 'e4', color: 'amber' },
-              { type: 'arrow', from: 'bad', to: 'z9', color: 'evil' },
-            ],
-          }));
-        });
-        ws.on('message', (raw) => {
-          const msg = JSON.parse(raw.toString());
-          seen.push(msg);
-          if (msg.event === 'board:annotate') {
-            try {
-              assert.ok(seen.some((m) => m.event === 'error' && m.status === 401));
-              assert.deepStrictEqual(msg.payload.annotations, [{ type: 'arrow', from: 'e2', to: 'e4', color: 'amber' }]);
-              ws.close();
-              resolve();
-            } catch (e) {
-              ws.close();
-              reject(e);
+    // 6. WebSocket authorization, unlisted isolation, annotation auth & message rate limit
+    await step('WebSocket unlisted isolation, move/annotate auth, sanitization, and message rate limit', async () => {
+      const gListed = (await req('POST', '/api/games', { mode: 'agent_vs_agent', whiteName: 'WsW', blackName: 'WsB' })).data;
+      const gUnlisted = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'SecretW',
+        blackName: 'SecretB',
+        unlisted: true,
+      })).data;
+
+      const lobby = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+      const victim = new WebSocket(`ws://127.0.0.1:${PORT}/ws?gameId=${gUnlisted.id}`);
+      const lobbyEvents = [];
+      const victimEvents = [];
+      lobby.on('message', (raw) => lobbyEvents.push(JSON.parse(raw.toString())));
+      victim.on('message', (raw) => victimEvents.push(JSON.parse(raw.toString())));
+
+      await Promise.all([
+        new Promise((resolve, reject) => { lobby.once('open', resolve); lobby.once('error', reject); }),
+        new Promise((resolve, reject) => { victim.once('open', resolve); victim.once('error', reject); }),
+      ]);
+
+      try {
+        // Moves on unlisted and listed games
+        assert.strictEqual((await req('POST', `/api/games/${gUnlisted.id}/move`, { move: 'e4', thought: 'Secret private thought' }, { 'x-seat-token': gUnlisted.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${gListed.id}/move`, { move: 'd4', thought: 'Listed thought' }, { 'x-seat-token': gListed.whiteToken })).status, 200);
+
+        // Unauthorized move + unauthorized/invalid/missing-game annotate attempts from unsubscribed socket
+        lobby.send(JSON.stringify({ type: 'move', gameId: gUnlisted.id, move: 'e5' }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: gUnlisted.id, annotations: [{ type: 'arrow', from: 'e2', to: 'e4', color: 'red' }] }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: gUnlisted.id, token: 'aur_invalid', annotations: [{ type: 'arrow', from: 'e2', to: 'e4', color: 'red' }] }));
+        lobby.send(JSON.stringify({ type: 'annotate', gameId: 'missing_game_id', token: gUnlisted.whiteToken, annotations: [] }));
+        await new Promise((r) => setTimeout(r, 150));
+
+        // Unsubscribed lobby socket must receive zero events for unlisted game and zero per-game events for listed game
+        assert.strictEqual(lobbyEvents.filter((m) => m.gameId === gUnlisted.id).length, 0, 'Unsubscribed WS client leaked unlisted game event');
+        assert.strictEqual(lobbyEvents.filter((m) => m.event === 'game:move' || m.event === 'game:update' || m.event === 'game:thinking' || m.event === 'board:annotate').length, 0, 'Unsubscribed WS client received per-game event');
+        assert.ok(lobbyEvents.some((m) => m.event === 'lobby:update' && m.gameId === gListed.id), 'Unsubscribed WS client should receive listed lobby:update');
+
+        // Victim subscribed to unlisted game received its move, but zero spoofed annotations
+        assert.ok(victimEvents.some((m) => m.event === 'game:move' && m.gameId === gUnlisted.id));
+        assert.strictEqual(victimEvents.filter((m) => m.event === 'board:annotate').length, 0, 'Unauthenticated annotate must not broadcast');
+
+        // Error codes returned for unauthorized move and annotate requests
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 401 && /seat token/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 401 && /annotate/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 403 && /annotate|invalid/i.test(m.error)));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 404));
+
+        // Authenticated annotate with valid token succeeds and sanitizes entries
+        const waitAnn = new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Timed out waiting for authorized board:annotate')), 2000);
+          victim.on('message', (raw) => {
+            const msg = JSON.parse(raw.toString());
+            if (msg.event === 'board:annotate') {
+              clearTimeout(t);
+              resolve(msg);
             }
-          }
+          });
         });
-        ws.on('error', reject);
-      });
-      assert.strictEqual((await req('DELETE', `/api/games/${gWs.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+        lobby.send(JSON.stringify({
+          type: 'annotate',
+          gameId: gUnlisted.id,
+          token: gUnlisted.whiteToken,
+          annotations: [
+            { type: 'arrow', from: 'e2', to: 'e4', color: 'amber' },
+            { type: 'arrow', from: 'bad', to: 'z9', color: 'evil' },
+          ],
+        }));
+        const annMsg = await waitAnn;
+        assert.deepStrictEqual(annMsg.payload.annotations, [{ type: 'arrow', from: 'e2', to: 'e4', color: 'amber' }]);
+        assert.strictEqual(lobbyEvents.filter((m) => m.event === 'board:annotate').length, 0);
+
+        // Per-socket WS message rate limiting (default burst=20)
+        for (let i = 0; i < 30; i++) {
+          lobby.send(JSON.stringify({ type: 'noop' }));
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        assert.ok(lobbyEvents.some((m) => m.event === 'error' && m.status === 429), 'Expected WS 429 message rate limit error');
+      } finally {
+        lobby.close();
+        victim.close();
+      }
+
+      assert.strictEqual((await req('DELETE', `/api/games/${gListed.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${gUnlisted.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
     // 7. Rate limiting
@@ -648,6 +750,121 @@ async function runTests() {
       assert.strictEqual(swept.result, '0-1');
       assert.strictEqual(swept.moveCount, 2);
       assert.strictEqual(swept.clocks.white, 0);
+    });
+
+    // 13. Trusted client IP extraction & spoofed X-Forwarded-For resistance under TRUST_PROXY=1
+    await step('getTrustedClientIp and spoofed X-Forwarded-For WS/HTTP limits under TRUST_PROXY=1', async () => {
+      // Direct helper checks
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '::ffff:127.0.0.1' } }, 0, { trustCfConnectingIp: true }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: false }),
+        '198.51.100.7'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7, 10.0.0.1' }, socket: { remoteAddress: '127.0.0.1' } }, 2, { trustCfConnectingIp: false }),
+        '198.51.100.7'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4' }, socket: { remoteAddress: '127.0.0.1' } }, 2, { trustCfConnectingIp: false }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': 'not-an-ip' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: false }),
+        '127.0.0.1'
+      );
+      assert.strictEqual(
+        getTrustedClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.7', 'cf-connecting-ip': '203.0.113.9' }, socket: { remoteAddress: '127.0.0.1' } }, 1, { trustCfConnectingIp: true }),
+        '203.0.113.9'
+      );
+
+      // Live server with TRUST_PROXY=1
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { TRUST_PROXY: '1', MAX_WS_PER_IP: '20', RL_DUEL: '2' });
+
+      const hstsRes = await req('GET', '/', null, { 'X-Forwarded-Proto': 'https' });
+      assert.strictEqual(hstsRes.headers['strict-transport-security'], 'max-age=31536000; includeSubDomains');
+
+      const sockets = [];
+      let stayOpen = 0;
+      let closed1013 = 0;
+      try {
+        await Promise.all(Array.from({ length: 24 }, (_, i) => new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, {
+            headers: { 'X-Forwarded-For': `198.51.100.${i + 1}, 127.0.0.1` },
+          });
+          sockets.push(ws);
+          let done = false;
+          ws.once('open', () => {
+            setTimeout(() => {
+              if (ws.readyState === 1) stayOpen++;
+              if (!done) { done = true; resolve(); }
+            }, 150);
+          });
+          ws.once('close', (code) => {
+            if (code === 1013) closed1013++;
+            if (!done) { done = true; resolve(); }
+          });
+          ws.once('error', () => {
+            if (!done) { done = true; resolve(); }
+          });
+        })));
+        assert.strictEqual(stayOpen, 20, `Expected 20 open WS connections, got ${stayOpen}`);
+        assert.strictEqual(closed1013, 4, `Expected 4 WS connections rejected with 1013, got ${closed1013}`);
+      } finally {
+        for (const ws of sockets) {
+          try { ws.close(); } catch (_) {}
+        }
+      }
+
+      // HTTP rate limit agrees with WS IP extraction under spoofed X-Forwarded-For
+      const statuses = [];
+      for (let i = 0; i < 3; i++) {
+        const r = await req('POST', '/api/demo/duel', {}, { 'X-Forwarded-For': `198.51.100.${i + 50}, 127.0.0.1` });
+        statuses.push(r.status);
+      }
+      assert.strictEqual(statuses[2], 429, `Expected spoofed X-Forwarded-For HTTP requests to share rate-limit bucket, got ${statuses.join(',')}`);
+
+      // Cloudflare CF-Connecting-IP support when TRUST_CF_CONNECTING_IP=1
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { TRUST_PROXY: '1', TRUST_CF_CONNECTING_IP: '1', MAX_WS_PER_IP: '2' });
+      const cfSockets = [];
+      let cfOpen = 0;
+      let cfClosed1013 = 0;
+      try {
+        const specs = [
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.1, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.2, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.10', 'X-Forwarded-For': '198.51.100.3, 127.0.0.1' },
+          { 'CF-Connecting-IP': '203.0.113.20', 'X-Forwarded-For': '198.51.100.4, 127.0.0.1' },
+        ];
+        await Promise.all(specs.map((headers) => new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers });
+          cfSockets.push(ws);
+          let done = false;
+          ws.once('open', () => {
+            setTimeout(() => {
+              if (ws.readyState === 1) cfOpen++;
+              if (!done) { done = true; resolve(); }
+            }, 150);
+          });
+          ws.once('close', (code) => {
+            if (code === 1013) cfClosed1013++;
+            if (!done) { done = true; resolve(); }
+          });
+          ws.once('error', () => {
+            if (!done) { done = true; resolve(); }
+          });
+        })));
+        assert.strictEqual(cfOpen, 3, `Expected 3 open CF WS connections (2 for .10 + 1 for .20), got ${cfOpen}`);
+        assert.strictEqual(cfClosed1013, 1, `Expected 1 CF WS connection rejected with 1013, got ${cfClosed1013}`);
+      } finally {
+        for (const ws of cfSockets) {
+          try { ws.close(); } catch (_) {}
+        }
+      }
     });
 
     const elapsed = Math.round(performance.now() - t0);

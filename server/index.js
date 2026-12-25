@@ -24,7 +24,8 @@ const {
   sanitizeText,
   sanitizeHexColor,
   sanitizeAnnotations,
-  getClientIp,
+  parseTrustProxyHops,
+  getTrustedClientIp,
   getSafeBaseUrl,
   createRateLimiter,
 } = require('./security');
@@ -42,10 +43,14 @@ const { buildAgentsMarkdown, buildOpenApiSpec } = require('./docs');
 const PORT = Number(process.env.PORT || 3847);
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
-const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+const TRUST_PROXY_HOPS = parseTrustProxyHops(process.env.TRUST_PROXY);
+const TRUST_PROXY = TRUST_PROXY_HOPS > 0;
+const TRUST_CF_CONNECTING_IP = process.env.TRUST_CF_CONNECTING_IP === '1' || process.env.TRUST_CF_CONNECTING_IP === 'true';
 const MAX_CONCURRENT_DEMOS = Number(process.env.MAX_CONCURRENT_DEMOS || 8);
 const MAX_WS_PER_IP = Number(process.env.MAX_WS_PER_IP || 20);
 const MAX_WS_GLOBAL = Number(process.env.MAX_WS_GLOBAL || 500);
+const WS_MSG_BURST = Math.max(1, Number(process.env.WS_MSG_BURST) || 20);
+const WS_MSG_RATE_PER_SEC = Math.max(1, Number(process.env.WS_MSG_RATE_PER_SEC) || 10);
 const MAX_SSE_PER_IP = Number(process.env.MAX_SSE_PER_IP || 10);
 const MAX_WAIT_PER_IP = Number(process.env.MAX_WAIT_PER_IP || 20);
 
@@ -231,9 +236,9 @@ function sendCachedStatic(req, res, asset) {
 
 const app = express();
 app.disable('x-powered-by');
-if (TRUST_PROXY) app.set('trust proxy', 1);
+if (TRUST_PROXY) app.set('trust proxy', TRUST_PROXY_HOPS);
 app.use(securityHeaders);
-app.use(cors());
+app.use(['/api', '/agents.md'], cors());
 app.use(express.json({ limit: '32kb' }));
 
 // Per-IP rate limiters (tunable via env for stress benchmarks)
@@ -598,9 +603,10 @@ function hasSubscribers(gameId, event) {
   const sseSet = sseClients.get(gameId);
   if (sseSet && sseSet.size > 0) return true;
   if (wss.clients.size > 0) {
-    if (event === 'lobby:update') return true;
+    const isLobbyEvent = event === 'lobby:update';
     for (const client of wss.clients) {
-      if (client.readyState === 1 && (!client._gameId || client._gameId === gameId)) return true;
+      if (client.readyState !== 1) continue;
+      if (isLobbyEvent || (gameId && client._gameId === gameId)) return true;
     }
   }
   return false;
@@ -609,11 +615,12 @@ function hasSubscribers(gameId, event) {
 function broadcast(gameId, event, payload) {
   if (!hasSubscribers(gameId, event)) return;
   const msg = JSON.stringify({ event, gameId, payload, ts: Date.now() });
+  const isLobbyEvent = event === 'lobby:update';
 
-  // WebSocket clients
+  // WebSocket clients: unsubscribed sockets only receive lobby:update
   for (const client of wss.clients) {
     if (client.readyState !== 1) continue;
-    if (!client._gameId || client._gameId === gameId || event === 'lobby:update') {
+    if (isLobbyEvent || (gameId && client._gameId === gameId)) {
       try {
         client.send(msg);
       } catch (_) {}
@@ -1196,7 +1203,7 @@ app.post('/api/games/:id/wait', rlRead, (req, res) => {
     return res.json(buildCompactState(game));
   }
 
-  const ip = getClientIp(req);
+  const ip = getTrustedClientIp(req, TRUST_PROXY_HOPS, { trustCfConnectingIp: TRUST_CF_CONNECTING_IP });
   if ((waitIpCounts.get(ip) || 0) >= MAX_WAIT_PER_IP) {
     return res.status(429).json({ error: 'Too many concurrent wait requests from this IP' });
   }
@@ -1453,7 +1460,7 @@ app.get('/api/games/:id/events', (req, res) => {
   const game = store.getGame(gameId);
   if (!game) return res.status(404).json({ error: 'Game not found' });
 
-  const ip = getClientIp(req);
+  const ip = getTrustedClientIp(req, TRUST_PROXY_HOPS, { trustCfConnectingIp: TRUST_CF_CONNECTING_IP });
   if ((sseIpCounts.get(ip) || 0) >= MAX_SSE_PER_IP) {
     return res.status(429).json({ error: 'Too many SSE connections from this IP' });
   }
@@ -1520,7 +1527,7 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
-  const ip = String((TRUST_PROXY && req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null) || req.socket?.remoteAddress || 'unknown');
+  const ip = getTrustedClientIp(req, TRUST_PROXY_HOPS, { trustCfConnectingIp: TRUST_CF_CONNECTING_IP });
   if (wss.clients.size > MAX_WS_GLOBAL || (wsIpCounts.get(ip) || 0) >= MAX_WS_PER_IP) {
     ws.close(1013, 'Too many connections');
     return;
@@ -1541,14 +1548,43 @@ wss.on('connection', (ws, req) => {
     }
   }
 
+  // Per-socket token-bucket message rate limiter
+  let msgTokens = WS_MSG_BURST;
+  let msgLastRefill = Date.now();
+  let msgDropNotified = false;
+  function allowWsMessage() {
+    const now = Date.now();
+    const elapsedSec = Math.max(0, (now - msgLastRefill) / 1000);
+    msgLastRefill = now;
+    msgTokens = Math.min(WS_MSG_BURST, msgTokens + elapsedSec * WS_MSG_RATE_PER_SEC);
+    if (msgTokens < 1) return false;
+    msgTokens -= 1;
+    msgDropNotified = false;
+    return true;
+  }
+
   ws.on('message', (raw) => {
+    if (!allowWsMessage()) {
+      if (!msgDropNotified) {
+        msgDropNotified = true;
+        try {
+          ws.send(JSON.stringify({ event: 'error', status: 429, error: 'Too many WebSocket messages; slow down.' }));
+        } catch (_) {}
+      }
+      return;
+    }
+
     try {
       const msg = JSON.parse(raw.toString());
+      if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'subscribe' && typeof msg.gameId === 'string') {
-        ws._gameId = msg.gameId;
-        const game = store.getGame(msg.gameId);
-        if (game) {
-          ws.send(JSON.stringify({ event: 'game:init', gameId: msg.gameId, payload: buildPublicGame(game, false) }));
+        const targetId = msg.gameId.trim();
+        ws._gameId = targetId || null;
+        if (targetId) {
+          const game = store.getGame(targetId);
+          if (game) {
+            ws.send(JSON.stringify({ event: 'game:init', gameId: targetId, payload: buildPublicGame(game, false) }));
+          }
         }
       } else if (msg.type === 'move' && typeof msg.gameId === 'string') {
         const game = store.getGame(msg.gameId);
@@ -1563,6 +1599,16 @@ wss.on('connection', (ws, req) => {
         });
         if (out.error) ws.send(JSON.stringify({ event: 'error', error: out.error, legalMoves: out.legalMoves }));
       } else if (msg.type === 'annotate' && typeof msg.gameId === 'string') {
+        const game = store.getGame(msg.gameId);
+        if (!game) return ws.send(JSON.stringify({ event: 'error', status: 404, error: 'Game not found' }));
+        const token = typeof msg.token === 'string' ? msg.token : null;
+        if (!matchGameToken(game, token)) {
+          return ws.send(JSON.stringify({
+            event: 'error',
+            status: token ? 403 : 401,
+            error: token ? 'Invalid seat or creator token' : 'Seat or creator token required to annotate',
+          }));
+        }
         const clean = sanitizeAnnotations(msg.annotations);
         broadcast(msg.gameId, 'board:annotate', { annotations: clean });
       }
