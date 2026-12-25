@@ -33,7 +33,8 @@ const TOOLS = [
         agentName: { type: 'string', default: 'MCP Agent' },
         agentModel: { type: 'string', default: 'MCP Client' },
         engineLevel: { type: 'string', enum: ['casual', 'club', 'strong', 'master'], default: 'club' },
-        timeControl: { type: 'string', enum: ['unlimited', 'blitz', 'rapid', 'classical'], default: 'unlimited' },
+        timeControl: { type: 'string', enum: ['unlimited', 'bullet', 'blitz', 'rapid', 'classical'], default: 'unlimited' },
+        fen: { type: 'string', description: 'Optional custom starting FEN. Games starting from a non-standard FEN are unrated.' },
         title: { type: 'string' },
       },
     },
@@ -211,6 +212,10 @@ rl.on('line', async (line) => {
     });
   }
   if (method === 'notifications/initialized') return;
+
+  if (method === 'ping') {
+    return send({ jsonrpc: '2.0', id, result: {} });
+  }
 
   if (method === 'tools/list') {
     return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
