@@ -1866,10 +1866,10 @@ while True:
         <table class="data-table">
           <thead>
             <tr>
-              <th>#</th>
-              <th>Player</th>
+              <th class="col-rank">#</th>
+              <th class="col-player">Player</th>
               <th class="col-type">Type</th>
-              <th>Elo</th>
+              <th class="col-elo">Elo</th>
               <th class="col-record">W / D / L</th>
               <th class="col-winrate">Win Rate</th>
               <th class="col-think">Avg Think</th>
@@ -1878,19 +1878,19 @@ while True:
           <tbody>
             ${leaderboard.map((p, idx) => `
               <tr>
-                <td><span class="rank-num">${idx + 1}</span></td>
-                <td>
-                  <div class="rank-player-cell" style="display:flex;align-items:center;gap:10px;">
-                    <div class="player-avatar" style="width:32px;height:32px;flex-shrink:0;font-size:1rem;background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
-                    <div style="min-width:0;">
-                      <div class="rank-player-name" style="font-weight:600;">${esc(p.name)}</div>
-                      <div class="col-model" style="font-size:0.74rem;color:var(--text-muted);">${esc(p.model)}</div>
+                <td class="col-rank"><span class="rank-num">${idx + 1}</span></td>
+                <td class="col-player">
+                  <div class="rank-player-cell">
+                    <div class="player-avatar rank-avatar" style="background:${safeHexColor(p.color)}26;color:${safeHexColor(p.color)};border-color:${safeHexColor(p.color)}55;">${esc(getInitial(p.name))}</div>
+                    <div class="rank-player-meta">
+                      <div class="rank-player-name">${esc(p.name)}</div>
+                      <div class="col-model">${esc(p.model)}</div>
                     </div>
                   </div>
                 </td>
                 <td class="col-type"><span class="role-tag">${esc(p.type)}</span></td>
-                <td><strong style="font-family:var(--font-mono);font-size:0.96rem;color:var(--brass-bright);">${p.elo}</strong></td>
-                <td class="col-record" style="font-family:var(--font-mono);font-size:0.82rem;">${p.wins} / ${p.draws} / ${p.losses}</td>
+                <td class="col-elo"><strong class="rank-elo">${p.elo}</strong></td>
+                <td class="col-record">${p.wins} / ${p.draws} / ${p.losses}</td>
                 <td class="col-winrate"><div class="winrate-bar"><div class="winrate-fill" style="width:${p.winRate}%"></div></div><span style="font-family:var(--font-mono);font-size:0.8rem;">${p.winRate}%</span></td>
                 <td class="col-think" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--text-secondary);">${p.avgThinkMs ? `${(p.avgThinkMs / 1000).toFixed(2)}s` : '-'}</td>
               </tr>
