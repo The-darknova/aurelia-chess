@@ -21,8 +21,9 @@ const assert = require('assert');
 const { spawn, execFileSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 const WebSocket = require('ws');
+const { Chess } = require('chess.js');
 
-const { chooseBestMove, evaluateFenFast } = require('../server/engine');
+const { chooseBestMove, evaluateFenFast, classifyMoveQuality } = require('../server/engine');
 const { buildGamePgn } = require('../server/store');
 const { getTrustedClientIp } = require('../server/security');
 
@@ -2046,6 +2047,387 @@ async function runTests() {
       } finally {
         gameWs.close();
         lobbyWs.close();
+      }
+    });
+
+    // 26. Issue #38: SEO/HTML rate limiting, caching/freshness, unlisted index migration, timeout-before-meta, title dedup
+    await step('SEO/HTML rlRead, ETag/gzip cache, mutation freshness, unlisted index migration, timeout meta, title dedup (#38)', async () => {
+      // A. Rate-limiting (429 + Retry-After) on SEO/HTML routes without breaking normal flows
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { RL_READ: '4', RL_CREATE: '400', RL_MUTATE: '400', RL_MOVE: '1000' });
+      const okPaths = ['/robots.txt', '/sitemap.xml', '/', '/game/opera1858'];
+      for (const p of okPaths) {
+        const r = await req('GET', p);
+        assert.strictEqual(r.status, 200, `Expected 200 for ${p} within RL_READ=4, got ${r.status}`);
+      }
+      for (const p of ['/robots.txt', '/sitemap.xml', '/', '/index.html', '/connect', '/game/opera1858']) {
+        const r = await req('GET', p);
+        assert.strictEqual(r.status, 429, `Expected 429 for ${p} past RL_READ=4, got ${r.status}`);
+        const retryAfter = Number(r.headers['retry-after']);
+        assert.ok(Number.isFinite(retryAfter) && retryAfter >= 1, `Expected valid Retry-After on ${p}, got ${r.headers['retry-after']}`);
+      }
+
+      // Restart with generous rate limits for caching, freshness, and metadata checks
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+
+      // B. Cached ETag/304/gzip + CDN-Cache-Control: no-store + Vary on /sitemap.xml, /, and /game/:id
+      const smGz = await req('GET', '/sitemap.xml', null, { 'Accept-Encoding': 'gzip' });
+      assert.strictEqual(smGz.status, 200);
+      assert.strictEqual(smGz.headers['content-encoding'], 'gzip');
+      assert.ok(smGz.headers.etag, 'Expected ETag on /sitemap.xml');
+      assert.strictEqual(smGz.headers['cache-control'], 'no-cache, must-revalidate');
+      assert.strictEqual(smGz.headers['cdn-cache-control'], 'no-store');
+      assert.strictEqual(smGz.headers['cloudflare-cdn-cache-control'], 'no-store');
+      assert.ok(/accept-encoding/i.test(smGz.headers.vary || ''), 'Expected Accept-Encoding in sitemap Vary');
+      assert.ok(/host/i.test(smGz.headers.vary || ''), 'Expected Host in sitemap Vary');
+
+      const sm304 = await req('GET', '/sitemap.xml', null, { 'If-None-Match': smGz.headers.etag, 'Accept-Encoding': 'gzip' });
+      assert.strictEqual(sm304.status, 304);
+      assert.strictEqual(sm304.headers.etag, smGz.headers.etag);
+      assert.strictEqual(sm304.headers['cdn-cache-control'], 'no-store');
+
+      for (const htmlRoute of ['/', '/game/opera1858']) {
+        const resGz = await req('GET', htmlRoute, null, { 'Accept-Encoding': 'gzip' });
+        assert.strictEqual(resGz.status, 200);
+        assert.strictEqual(resGz.headers['content-encoding'], 'gzip');
+        assert.ok(resGz.headers.etag, `Expected ETag on ${htmlRoute}`);
+        assert.strictEqual(resGz.headers['cache-control'], 'no-cache, must-revalidate');
+        assert.strictEqual(resGz.headers['cdn-cache-control'], 'no-store');
+        assert.strictEqual(resGz.headers['cloudflare-cdn-cache-control'], 'no-store');
+        assert.ok(/accept-encoding/i.test(resGz.headers.vary || ''));
+        assert.ok(/host/i.test(resGz.headers.vary || ''));
+
+        const resId = await req('GET', htmlRoute, null, { 'Accept-Encoding': 'identity' });
+        assert.strictEqual(resId.status, 200);
+        assert.strictEqual(resId.headers['content-encoding'], undefined);
+        assert.strictEqual(resId.headers.etag, resGz.headers.etag);
+
+        const res304 = await req('GET', htmlRoute, null, { 'If-None-Match': resGz.headers.etag });
+        assert.strictEqual(res304.status, 304);
+        assert.strictEqual(res304.headers.etag, resGz.headers.etag);
+        assert.strictEqual(res304.headers['cdn-cache-control'], 'no-store');
+      }
+
+      // Immediate cache freshness across move -> resign -> delete for /game/:id and /sitemap.xml
+      const gFresh = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'FreshW',
+        blackName: 'FreshB',
+      })).data;
+      const activeHtml = await req('GET', `/game/${gFresh.id}`);
+      assert.strictEqual(activeHtml.status, 200);
+      assert.ok(activeHtml.text.includes('Live game in progress (0 plies played)'));
+      assert.strictEqual((await req('GET', `/game/${gFresh.id}`, null, { 'If-None-Match': activeHtml.headers.etag })).status, 304);
+
+      const smBeforeFinish = await req('GET', '/sitemap.xml');
+      assert.ok(!smBeforeFinish.text.includes(`/game/${gFresh.id}`));
+
+      assert.strictEqual((await req('POST', `/api/games/${gFresh.id}/move`, { move: 'e4' }, { 'x-seat-token': gFresh.whiteToken })).status, 200);
+      const afterMoveHtml = await req('GET', `/game/${gFresh.id}`, null, { 'If-None-Match': activeHtml.headers.etag });
+      assert.strictEqual(afterMoveHtml.status, 200, 'Expected fresh 200 after move');
+      assert.notStrictEqual(afterMoveHtml.headers.etag, activeHtml.headers.etag);
+      assert.ok(afterMoveHtml.text.includes('Live game in progress (1 plies played)'));
+
+      assert.strictEqual((await req('POST', `/api/games/${gFresh.id}/resign`, {}, { 'x-seat-token': gFresh.whiteToken })).status, 200);
+      const smAfterFinish = await req('GET', '/sitemap.xml', null, { 'If-None-Match': smBeforeFinish.headers.etag });
+      assert.strictEqual(smAfterFinish.status, 200, 'Expected fresh sitemap 200 after finish');
+      assert.notStrictEqual(smAfterFinish.headers.etag, smBeforeFinish.headers.etag);
+      assert.ok(smAfterFinish.text.includes(`/game/${gFresh.id}`), 'Finished listed game must immediately appear in sitemap.xml');
+
+      const finHtml = await req('GET', `/game/${gFresh.id}`, null, { 'If-None-Match': afterMoveHtml.headers.etag });
+      assert.strictEqual(finHtml.status, 200, 'Expected fresh 200 after resign');
+      assert.ok(finHtml.text.includes('Final result 0-1 by resignation in 1 plies'));
+
+      assert.strictEqual((await req('DELETE', `/api/games/${gFresh.id}`, null, { 'x-game-token': gFresh.creatorToken })).status, 200);
+      const smAfterDel = await req('GET', '/sitemap.xml', null, { 'If-None-Match': smAfterFinish.headers.etag });
+      assert.strictEqual(smAfterDel.status, 200, 'Expected fresh sitemap 200 after delete');
+      assert.ok(!smAfterDel.text.includes(`/game/${gFresh.id}`), 'Deleted game must immediately vanish from sitemap.xml');
+      const delHtml = await req('GET', `/game/${gFresh.id}`, null, { 'If-None-Match': finHtml.headers.etag });
+      assert.strictEqual(delHtml.status, 404);
+      assert.ok(delHtml.text.includes('<meta name="robots" content="noindex" />'));
+
+      // C. buildMatchMeta title deduplication (untitled vs case-insensitive trim vs custom title)
+      const gUntitled = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'Alpha Bot',
+        blackName: 'Beta Bot',
+      })).data;
+      const gCaseDup = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        title: '  alpha bot vs beta bot  ',
+        whiteName: 'Alpha Bot',
+        blackName: 'Beta Bot',
+      })).data;
+      const gCustom = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        title: 'Grand Finale',
+        whiteName: 'Alpha Bot',
+        blackName: 'Beta Bot',
+      })).data;
+      const untitledHtml = (await req('GET', `/game/${gUntitled.id}`)).text;
+      const caseDupHtml = (await req('GET', `/game/${gCaseDup.id}`)).text;
+      const customHtml = (await req('GET', `/game/${gCustom.id}`)).text;
+      assert.ok(untitledHtml.includes('<title>Alpha Bot vs Beta Bot - Aurelia Chess</title>'), 'Untitled match title must not repeat players');
+      assert.ok(untitledHtml.includes('<meta property="og:title" content="Alpha Bot vs Beta Bot - Aurelia Chess" />'));
+      assert.ok(caseDupHtml.includes('<title>Alpha Bot vs Beta Bot - Aurelia Chess</title>'), 'Case-insensitive trimmed match title must deduplicate');
+      assert.ok(customHtml.includes('<title>Grand Finale: Alpha Bot vs Beta Bot - Aurelia Chess</title>'), 'Custom match title must preserve colon format');
+      for (const id of [gUntitled.id, gCaseDup.id, gCustom.id]) {
+        assert.strictEqual((await req('DELETE', `/api/games/${id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      }
+
+      // D. EXPLAIN QUERY PLAN for listGamesByStatus on fresh DB and upgraded legacy DBs
+      const checkQueryPlan = (dbPath, label) => {
+        const db = new DatabaseSync(dbPath);
+        try {
+          const idxCols = db.prepare("PRAGMA index_info('idx_games_status_updated')").all()
+            .sort((a, b) => a.seqno - b.seqno)
+            .map((r) => r.name);
+          assert.deepStrictEqual(idxCols, ['unlisted', 'status', 'updated_at_ms'], `${label}: wrong idx_games_status_updated columns`);
+          const plan = db.prepare(
+            'EXPLAIN QUERY PLAN SELECT * FROM games WHERE unlisted = 0 AND status = ? ORDER BY updated_at_ms DESC LIMIT ?'
+          ).all('finished', 200);
+          const detail = plan.map((p) => String(p.detail || '')).join(' | ');
+          console.log(`        EQP (${label}): ${detail}`);
+          assert.ok(detail.includes('idx_games_status_updated'), `${label}: expected idx_games_status_updated, got ${detail}`);
+          assert.ok(detail.includes('unlisted=?') && detail.includes('status=?'), `${label}: expected unlisted=? AND status=?, got ${detail}`);
+          assert.ok(!/TEMP B-TREE/i.test(detail), `${label}: unexpected TEMP B-TREE in ${detail}`);
+          const listPlan = db.prepare(
+            'EXPLAIN QUERY PLAN SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'
+          ).all(60);
+          const listDetail = listPlan.map((p) => String(p.detail || '')).join(' | ');
+          console.log(`        EQP listGames (${label}): ${listDetail}`);
+          assert.ok(listDetail.includes('idx_games_unlisted_updated'), `${label}: expected idx_games_unlisted_updated for listGames, got ${listDetail}`);
+          assert.ok(!/TEMP B-TREE/i.test(listDetail), `${label}: unexpected TEMP B-TREE in listGames plan ${listDetail}`);
+        } finally {
+          db.close();
+        }
+      };
+
+      checkQueryPlan(path.join(tmpDir, 'aurelia.db'), 'fresh');
+
+      // Legacy DB #1: has unlisted column, old (status, updated_at_ms DESC) index
+      const legIdxDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-idx-leg1-'));
+      // Legacy DB #2: lacks unlisted column entirely, old (status, updated_at_ms DESC) index
+      const legIdxDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-idx-leg2-'));
+      try {
+        const ldb1 = new DatabaseSync(path.join(legIdxDir1, 'aurelia.db'));
+        ldb1.exec(`
+          CREATE TABLE games (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+            result TEXT, end_reason TEXT, winner TEXT, fen TEXT NOT NULL, pgn TEXT NOT NULL,
+            turn TEXT NOT NULL, engine_level TEXT NOT NULL, move_count INTEGER NOT NULL DEFAULT 0,
+            last_san TEXT, time_control_json TEXT NOT NULL, players_json TEXT NOT NULL,
+            clocks_json TEXT NOT NULL, draw_offer TEXT, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, creator_token TEXT,
+            unlisted INTEGER NOT NULL DEFAULT 0, initial_fen TEXT, elo_recorded INTEGER NOT NULL DEFAULT 0,
+            unrated INTEGER NOT NULL DEFAULT 0, clock_deadline_ms INTEGER
+          );
+          CREATE TABLE moves (game_id TEXT NOT NULL, ply INTEGER NOT NULL, data_json TEXT NOT NULL, PRIMARY KEY (game_id, ply));
+          CREATE TABLE leaderboard (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, model TEXT NOT NULL, elo INTEGER NOT NULL, wins INTEGER NOT NULL, draws INTEGER NOT NULL, losses INTEGER NOT NULL, total_think_ms INTEGER NOT NULL, moves INTEGER NOT NULL, color TEXT NOT NULL);
+          CREATE INDEX idx_games_status_updated ON games (status, updated_at_ms DESC);
+        `);
+        ldb1.close();
+
+        execFileSync(process.execPath, ['-e', `
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          s.close();
+        `], { env: { ...process.env, AURELIA_DATA_DIR: legIdxDir1 }, encoding: 'utf8' });
+        checkQueryPlan(path.join(legIdxDir1, 'aurelia.db'), 'legacy-old-index');
+
+        const ldb2 = new DatabaseSync(path.join(legIdxDir2, 'aurelia.db'));
+        ldb2.exec(`
+          CREATE TABLE games (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+            result TEXT, end_reason TEXT, winner TEXT, fen TEXT NOT NULL, pgn TEXT NOT NULL,
+            turn TEXT NOT NULL, engine_level TEXT NOT NULL, move_count INTEGER NOT NULL DEFAULT 0,
+            last_san TEXT, time_control_json TEXT NOT NULL, players_json TEXT NOT NULL,
+            clocks_json TEXT NOT NULL, draw_offer TEXT, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+          );
+          CREATE TABLE moves (game_id TEXT NOT NULL, ply INTEGER NOT NULL, data_json TEXT NOT NULL, PRIMARY KEY (game_id, ply));
+          CREATE TABLE leaderboard (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, model TEXT NOT NULL, elo INTEGER NOT NULL, wins INTEGER NOT NULL, draws INTEGER NOT NULL, losses INTEGER NOT NULL, total_think_ms INTEGER NOT NULL, moves INTEGER NOT NULL, color TEXT NOT NULL);
+          CREATE INDEX idx_games_status_updated ON games (status, updated_at_ms DESC);
+        `);
+        ldb2.close();
+
+        execFileSync(process.execPath, ['-e', `
+          const { Store } = require(${JSON.stringify(path.join(ROOT, 'server', 'store.js'))});
+          const s = new Store();
+          s.close();
+        `], { env: { ...process.env, AURELIA_DATA_DIR: legIdxDir2 }, encoding: 'utf8' });
+        checkQueryPlan(path.join(legIdxDir2, 'aurelia.db'), 'legacy-no-unlisted-col');
+      } finally {
+        fs.rmSync(legIdxDir1, { recursive: true, force: true });
+        fs.rmSync(legIdxDir2, { recursive: true, force: true });
+      }
+
+      // E. GET /game/:id calls checkActiveTimeout(game) before buildMatchMeta(game) (and preserves unlisted privacy)
+      const gHtmlExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        whiteName: 'MetaExpW',
+        blackName: 'MetaExpB',
+        timeControl: 'bullet',
+      })).data;
+      const gHtmlUnlExp = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        title: 'SecretTimeoutTitle777',
+        whiteName: 'SecretTimeoutW777',
+        blackName: 'SecretTimeoutB777',
+        timeControl: 'bullet',
+        unlisted: true,
+      })).data;
+      for (const g of [gHtmlExp, gHtmlUnlExp]) {
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/move`, { move: 'e4' }, { 'x-seat-token': g.whiteToken })).status, 200);
+        assert.strictEqual((await req('POST', `/api/games/${g.id}/move`, { move: 'e5' }, { 'x-seat-token': g.blackToken })).status, 200);
+      }
+
+      // Warm cache before simulating pre-sweep clock expiry
+      assert.ok((await req('GET', `/game/${gHtmlExp.id}`)).text.includes('Live game in progress (2 plies played)'));
+
+      await stopServer(proc.child);
+      const dbHtmlExp = new DatabaseSync(path.join(tmpDir, 'aurelia.db'));
+      const pastTick = Date.now() - 2000;
+      const expClk = JSON.stringify({ white: 100, black: 60000, lastTickAt: pastTick });
+      dbHtmlExp.prepare('UPDATE games SET clocks_json = ?, clock_deadline_ms = ? WHERE id IN (?, ?)').run(expClk, Date.now() + 60000, gHtmlExp.id, gHtmlUnlExp.id);
+      dbHtmlExp.close();
+
+      proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+      const expPage = await req('GET', `/game/${gHtmlExp.id}`);
+      assert.strictEqual(expPage.status, 200);
+      assert.ok(expPage.text.includes('Final result 0-1 by timeout in 2 plies'), `Expected timeout metadata in GET /game/:id, got snippet: ${expPage.text.slice(0, 1200)}`);
+      const smAfterExp = await req('GET', '/sitemap.xml');
+      assert.ok(smAfterExp.text.includes(`/game/${gHtmlExp.id}`), 'Timed-out public game must immediately appear in sitemap.xml');
+
+      const expUnlPage = await req('GET', `/game/${gHtmlUnlExp.id}`);
+      assert.strictEqual(expUnlPage.status, 200);
+      assert.ok(!expUnlPage.text.includes('SecretTimeoutTitle777'), 'Unlisted timeout must never leak title');
+      assert.ok(!expUnlPage.text.includes('SecretTimeoutW777'), 'Unlisted timeout must never leak player names');
+      assert.ok(expUnlPage.text.includes('<meta name="robots" content="noindex, nofollow" />'));
+      assert.strictEqual((await req('GET', `/api/games/${gHtmlUnlExp.id}`)).data.endReason, 'timeout');
+
+      assert.strictEqual((await req('DELETE', `/api/games/${gHtmlExp.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${gHtmlUnlExp.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+    });
+
+    // 27. Issue #39: Async worker-offloaded PGN evaluation (400-600 ply parity + non-blocking /api/health)
+    await step('Async PGN import evaluation parity and event-loop responsiveness (#39)', async () => {
+      // Build a deterministic legal 440-ply PGN with zero threefold repetition and zero 50-move draw
+      const targetPlies = 440;
+      const chess = new Chess();
+      const posCounts = new Map();
+      const fenKey = (f) => f.split(/\s+/).slice(0, 4).join(' ');
+      posCounts.set(fenKey(chess.fen()), 1);
+
+      const moveAtPly = (ply) => {
+        const halfMoveClock = Number(chess.fen().split(/\s+/)[4] || 0);
+        const moves = chess.moves({ verbose: true });
+        // Prefer non-capturing quiet shuffles, pushing a pawn well before the 50-move rule triggers
+        const pawnMoves = moves.filter((m) => m.piece === 'p' && !m.captured && !m.promotion);
+        const shuffleMoves = moves.filter((m) => (m.piece === 'n' || m.piece === 'r' || m.piece === 'b' || m.piece === 'k') && !m.captured);
+        const pools = halfMoveClock >= 50 ? [pawnMoves, shuffleMoves, moves] : [shuffleMoves, pawnMoves, moves];
+        for (const pool of pools) {
+          for (let i = 0; i < pool.length; i++) {
+            const candidate = pool[(ply * 7 + i) % pool.length];
+            const test = new Chess(chess.fen());
+            test.move(candidate);
+            const nextKey = fenKey(test.fen());
+            if ((posCounts.get(nextKey) || 0) >= 2) continue;
+            if (test.isCheckmate() || test.isStalemate() || test.isInsufficientMaterial() || test.isDrawByFiftyMoves() || test.isThreefoldRepetition()) continue;
+            chess.move(candidate);
+            posCounts.set(nextKey, (posCounts.get(nextKey) || 0) + 1);
+            return true;
+          }
+        }
+        return false;
+      };
+
+      for (let i = 0; i < targetPlies; i++) {
+        assert.ok(moveAtPly(i), `Failed to extend synthetic PGN at ply ${i}`);
+      }
+      const longPgn = chess.pgn();
+      const expectedVerbose = chess.history({ verbose: true });
+      const startFen = expectedVerbose[0].before;
+      assert.strictEqual(expectedVerbose.length, targetPlies);
+
+      // Compute expected synchronous evalCpWhite & quality baseline
+      let prevExpected = evaluateFenFast(startFen);
+      const expectedSeries = expectedVerbose.map((m) => {
+        const evalCpWhite = evaluateFenFast(m.after);
+        const quality = classifyMoveQuality(prevExpected, evalCpWhite, m.color);
+        prevExpected = evalCpWhite;
+        return { evalCpWhite, quality };
+      });
+
+      // Import 3 copies concurrently while continuously polling /api/health
+      let polling = true;
+      const healthSamples = [];
+      const pollLoop = (async () => {
+        while (polling) {
+          const tHealth = performance.now();
+          const h = await req('GET', '/api/health', null, { 'Accept-Encoding': 'identity' });
+          const ms = performance.now() - tHealth;
+          assert.strictEqual(h.status, 200);
+          healthSamples.push(ms);
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      })();
+
+      const importResults = await Promise.all([1, 2, 3].map((n) =>
+        req('POST', '/api/games', {
+          mode: 'agent_vs_agent',
+          whiteName: `LongPgnW${n}`,
+          blackName: `LongPgnB${n}`,
+          pgn: longPgn,
+        })
+      ));
+      polling = false;
+      await pollLoop;
+
+      assert.ok(healthSamples.length >= 1, 'Expected at least 1 concurrent /api/health sample');
+      const maxHealthMs = Math.max(...healthSamples);
+      console.log(`        3x ${targetPlies}-ply PGN import: ${healthSamples.length} /api/health samples, max ${maxHealthMs.toFixed(1)}ms`);
+      assert.ok(maxHealthMs < 500, `Expected responsive /api/health during concurrent PGN imports, max was ${maxHealthMs.toFixed(1)}ms`);
+
+      for (const imp of importResults) {
+        assert.strictEqual(imp.status, 201, imp.text);
+        assert.strictEqual(imp.data.game.moveCount, targetPlies);
+        assert.strictEqual(imp.data.game.moveHistory.length, targetPlies);
+        assert.strictEqual(imp.data.unrated, true);
+        for (let i = 0; i < targetPlies; i++) {
+          const actual = imp.data.game.moveHistory[i];
+          const exp = expectedSeries[i];
+          assert.strictEqual(actual.evalCpWhite, exp.evalCpWhite, `Ply ${i + 1} evalCpWhite mismatch`);
+          assert.strictEqual(actual.quality, exp.quality, `Ply ${i + 1} quality mismatch`);
+        }
+        assert.strictEqual((await req('DELETE', `/api/games/${imp.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      }
+
+      // Concurrent demo + PGN requests must re-check MAX_CONCURRENT_DEMOS after async worker await
+      const demoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurelia-demo-cap-'));
+      await stopServer(proc.child);
+      try {
+        proc = await startServer(demoDir, { MAX_CONCURRENT_DEMOS: '1', RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
+        const demoResults = await Promise.all([1, 2, 3].map((n) =>
+          req('POST', '/api/games', {
+            mode: 'demo',
+            whiteName: `DemoCapW${n}`,
+            blackName: `DemoCapB${n}`,
+            pgn: longPgn,
+          })
+        ));
+        const demoCreated = demoResults.filter((r) => r.status === 201);
+        const demoLimited = demoResults.filter((r) => r.status === 429);
+        assert.strictEqual(demoCreated.length, 1, `Expected exactly 1 demo+pgn game under MAX_CONCURRENT_DEMOS=1, got statuses ${demoResults.map((r) => r.status).join(',')}`);
+        assert.strictEqual(demoLimited.length, 2, `Expected 2 demo+pgn requests rejected with 429, got statuses ${demoResults.map((r) => r.status).join(',')}`);
+        for (const d of demoCreated) {
+          assert.strictEqual((await req('DELETE', `/api/games/${d.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+        }
+      } finally {
+        await stopServer(proc.child);
+        fs.rmSync(demoDir, { recursive: true, force: true });
+        proc = await startServer(tmpDir, { RL_CREATE: '400', RL_MUTATE: '400', RL_READ: '1000', RL_MOVE: '1000' });
       }
     });
 

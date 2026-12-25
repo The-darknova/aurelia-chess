@@ -18,7 +18,7 @@ class EnginePool {
   constructor(maxWorkers = DEFAULT_MAX_WORKERS) {
     this.maxWorkers = Math.max(1, maxWorkers);
     this.workers = []; // { worker, busy }
-    this.queue = [];   // { id, fen, level, resolve, reject }
+    this.queue = [];   // { id, payload, resolve, reject }
     this.pending = new Map(); // id -> { entry, resolve, reject }
     this.nextId = 1;
     this.closing = false;
@@ -83,14 +83,24 @@ class EnginePool {
       const task = this.queue.shift();
       entry.busy = true;
       this.pending.set(task.id, { entry, resolve: task.resolve, reject: task.reject });
-      entry.worker.postMessage({ id: task.id, fen: task.fen, level: task.level });
+      entry.worker.postMessage({ id: task.id, ...task.payload });
     }
   }
 
   chooseBestMoveAsync(fen, level = 'club') {
     if (this.closing) return Promise.reject(new Error('Engine pool is shutting down'));
     return new Promise((resolve, reject) => {
-      this.queue.push({ id: this.nextId++, fen, level, resolve, reject });
+      this.queue.push({ id: this.nextId++, payload: { type: 'chooseBestMove', fen, level }, resolve, reject });
+      this._drain();
+    });
+  }
+
+  evaluateFensAsync(fens) {
+    if (this.closing) return Promise.reject(new Error('Engine pool is shutting down'));
+    if (!Array.isArray(fens)) return Promise.reject(new TypeError('evaluateFensAsync requires an array of FEN strings'));
+    if (fens.length === 0) return Promise.resolve([]);
+    return new Promise((resolve, reject) => {
+      this.queue.push({ id: this.nextId++, payload: { type: 'evaluateFens', fens }, resolve, reject });
       this._drain();
     });
   }

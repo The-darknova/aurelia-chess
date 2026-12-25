@@ -318,7 +318,6 @@ class Store {
       );
 
       CREATE INDEX IF NOT EXISTS idx_games_updated ON games (updated_at_ms DESC);
-      CREATE INDEX IF NOT EXISTS idx_games_status_updated ON games (status, updated_at_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_leaderboard_elo ON leaderboard (elo DESC);
     `);
 
@@ -330,6 +329,21 @@ class Store {
     if (!cols.has('unlisted')) {
       this.db.exec('ALTER TABLE games ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0');
     }
+
+    // Ensure idx_games_status_updated covers (unlisted, status, updated_at_ms DESC) after unlisted column exists
+    const statusIdxCols = this.db.prepare("PRAGMA index_info('idx_games_status_updated')").all()
+      .sort((a, b) => a.seqno - b.seqno)
+      .map((row) => row.name);
+    const expectedStatusIdxCols = ['unlisted', 'status', 'updated_at_ms'];
+    if (
+      statusIdxCols.length !== expectedStatusIdxCols.length ||
+      !expectedStatusIdxCols.every((name, idx) => statusIdxCols[idx] === name)
+    ) {
+      this.db.exec('DROP INDEX IF EXISTS idx_games_status_updated');
+      this.db.exec('CREATE INDEX idx_games_status_updated ON games (unlisted, status, updated_at_ms DESC)');
+    }
+    // Keep unfiltered listGames (WHERE unlisted = 0 ORDER BY updated_at_ms DESC) free of TEMP B-TREE sorting
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_games_unlisted_updated ON games (unlisted, updated_at_ms DESC)');
     if (!cols.has('initial_fen')) {
       this.db.exec('ALTER TABLE games ADD COLUMN initial_fen TEXT');
     }
