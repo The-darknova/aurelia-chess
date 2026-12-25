@@ -19,13 +19,14 @@ const DB_PATH = path.join(DATA_DIR, 'aurelia.db');
 const LEGACY_JSON_PATH = path.join(DATA_DIR, 'store.json');
 const CACHE_MAX = 256;
 const STANDARD_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const DEFAULT_START_FEN = STANDARD_START_FEN;
 
 function positionKey(fen) {
   return String(fen || '').trim().split(/\s+/).slice(0, 4).join(' ');
 }
 
 function getEffectiveStartFen(game) {
-  if (game && game.initialFen) return game.initialFen;
+  if (game && (game.initialFen || game.startFen)) return game.initialFen || game.startFen;
   const history = game && Array.isArray(game.moveHistory) ? game.moveHistory : [];
   if (history.length === 0) return (game && game.fen) || STANDARD_START_FEN;
   // Legacy rows created before initial_fen existed: verify move 1 fits standard start
@@ -274,7 +275,8 @@ class Store {
         creator_token TEXT,
         unlisted INTEGER NOT NULL DEFAULT 0,
         initial_fen TEXT,
-        elo_recorded INTEGER NOT NULL DEFAULT 0
+        elo_recorded INTEGER NOT NULL DEFAULT 0,
+        unrated INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS moves (
@@ -317,6 +319,9 @@ class Store {
     if (!cols.has('elo_recorded')) {
       this.db.exec('ALTER TABLE games ADD COLUMN elo_recorded INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('unrated')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN unrated INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   _prepareStatements() {
@@ -328,13 +333,13 @@ class Store {
           fen, pgn, turn, engine_level, move_count, last_san,
           time_control_json, players_json, clocks_json, draw_offer,
           created_at, updated_at, updated_at_ms, creator_token, unlisted,
-          initial_fen, elo_recorded
+          initial_fen, elo_recorded, unrated
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
-          ?, ?
+          ?, ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -358,7 +363,8 @@ class Store {
           creator_token = COALESCE(excluded.creator_token, games.creator_token),
           unlisted = excluded.unlisted,
           initial_fen = COALESCE(excluded.initial_fen, games.initial_fen),
-          elo_recorded = MAX(games.elo_recorded, excluded.elo_recorded)
+          elo_recorded = MAX(games.elo_recorded, excluded.elo_recorded),
+          unrated = MAX(games.unrated, excluded.unrated)
       `),
       markEloRecorded: this.db.prepare('UPDATE games SET elo_recorded = 1 WHERE id = ? AND elo_recorded = 0'),
       listActiveTimedGameIds: this.db.prepare(
@@ -513,8 +519,9 @@ class Store {
       updatedAtMs,
       game.creatorToken || null,
       game.unlisted ? 1 : 0,
-      game.initialFen || null,
-      game.eloRecorded ? 1 : 0
+      game.initialFen || game.startFen || null,
+      game.eloRecorded ? 1 : 0,
+      game.unrated ? 1 : 0
     );
   }
 
@@ -543,7 +550,9 @@ class Store {
       creatorToken: row.creator_token || null,
       unlisted: Boolean(row.unlisted),
       initialFen: row.initial_fen || null,
+      startFen: row.initial_fen || STANDARD_START_FEN,
       eloRecorded: Boolean(row.elo_recorded),
+      unrated: Boolean(row.unrated || (row.initial_fen && row.initial_fen !== STANDARD_START_FEN)),
     };
     if (moveHistory !== null) {
       game.moveHistory = moveHistory;
@@ -588,7 +597,9 @@ class Store {
     const mode = opts.mode || 'agent_vs_engine';
     const engineLevel = opts.engineLevel || 'club';
     const timeControl = opts.timeControl || { initialMs: 0, incrementMs: 0, label: 'Unlimited' };
-    const startFen = opts.fen || STANDARD_START_FEN;
+    const rawFen = typeof opts.fen === 'string' && opts.fen.trim() ? opts.fen.trim() : null;
+    const startFen = rawFen ? new Chess(rawFen).fen() : STANDARD_START_FEN;
+    const isCustomFen = startFen !== STANDARD_START_FEN;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -632,6 +643,8 @@ class Store {
       updatedAtMs: nowMs,
       creatorToken: makeToken(),
       unlisted: Boolean(opts.unlisted),
+      startFen,
+      unrated: Boolean(opts.unrated || isCustomFen),
       eloRecorded: false,
     };
 
@@ -806,7 +819,15 @@ class Store {
   }
 
   recordResult(game) {
-    if (!game || !game.result || game.mode === 'demo' || game.mode === 'showcase') return false;
+    if (
+      !game ||
+      !game.result ||
+      game.mode === 'demo' ||
+      game.mode === 'showcase' ||
+      game.unrated ||
+      (game.initialFen && game.initialFen !== STANDARD_START_FEN) ||
+      (game.startFen && game.startFen !== STANDARD_START_FEN)
+    ) return false;
     if (game.eloRecorded) return false;
     // Require at least 10 plies (5 full moves) to prevent 0-move resign Elo farming
     if (!game.moveHistory || game.moveHistory.length < 10) return false;
@@ -903,6 +924,7 @@ module.exports = {
   makeToken,
   DB_PATH,
   STANDARD_START_FEN,
+  DEFAULT_START_FEN,
   positionKey,
   countPositionOccurrences,
   buildGamePgn,

@@ -534,6 +534,8 @@ function buildPublicGame(game, includeTokens = false) {
     endReason: game.endReason,
     winner: game.winner,
     fen: game.fen,
+    startFen: game.initialFen || game.startFen || STANDARD_START_FEN,
+    unrated: Boolean(game.unrated),
     pgn: game.pgn,
     turn: game.turn,
     inCheck: meta.inCheck,
@@ -572,6 +574,8 @@ function buildCompactState(game) {
     moveNumber: Math.floor(game.moveHistory.length / 2) + 1,
     ply: game.moveHistory.length,
     fen: game.fen,
+    startFen: game.initialFen || game.startFen || STANDARD_START_FEN,
+    unrated: Boolean(game.unrated),
     ascii: meta.ascii,
     inCheck: meta.inCheck,
     result: game.result,
@@ -923,6 +927,7 @@ function summarizeGame(game) {
     endReason: game.endReason,
     winner: game.winner,
     fen: game.fen,
+    unrated: Boolean(game.unrated),
     turn: game.turn,
     moveCount,
     engineLevel: game.engineLevel,
@@ -971,6 +976,28 @@ app.post('/api/games', rlCreate, (req, res) => {
   }
   const engineLevel = LEVELS[body.engineLevel] ? body.engineLevel : 'club';
   const tc = TIME_CONTROLS[body.timeControl] || TIME_CONTROLS.unlimited;
+
+  let startFen = null;
+  if (body.fen !== undefined && body.fen !== null && !(typeof body.fen === 'string' && body.fen.trim() === '')) {
+    if (typeof body.fen !== 'string') {
+      return res.status(400).json({ error: 'Invalid FEN: expected a string' });
+    }
+    const candidate = body.fen.trim();
+    if (candidate.length > 128) {
+      return res.status(400).json({ error: 'Invalid FEN: string too long' });
+    }
+    let parsed;
+    try {
+      parsed = new Chess(candidate);
+    } catch (err) {
+      const detail = String(err.message || 'could not parse position').replace(/^Invalid FEN:\s*/i, '');
+      return res.status(400).json({ error: `Invalid FEN: ${detail}` });
+    }
+    if (parsed.isCheckmate() || parsed.isStalemate()) {
+      return res.status(400).json({ error: 'Invalid starting FEN: position is already finished (checkmate or stalemate)' });
+    }
+    startFen = parsed.fen();
+  }
 
   let agentSide = ['white', 'black', 'random'].includes(body.agentSide) ? body.agentSide : 'white';
   if (agentSide === 'random') {
@@ -1035,6 +1062,7 @@ app.post('/api/games', rlCreate, (req, res) => {
     white: seatCfg.white,
     black: seatCfg.black,
     unlisted,
+    ...(startFen ? { fen: startFen } : {}),
   });
 
   // Keep engine level metadata per side if set
@@ -1063,6 +1091,7 @@ app.post('/api/games', rlCreate, (req, res) => {
     stateUrl: `${baseUrl}/api/games/${game.id}/state`,
     agentsDocUrl: `${baseUrl}/agents.md`,
     unlisted: game.unlisted,
+    unrated: Boolean(game.unrated),
     agentSide: mode === 'human_vs_engine' ? null : agentSide,
     humanSide,
     agentToken: agentSeatToken,
@@ -1390,7 +1419,7 @@ app.post('/api/games/:id/takeback', rlMutate, (req, res) => {
   }
 
   const prev = game.moveHistory[game.moveHistory.length - 1];
-  const startFen = game.initialFen || STANDARD_START_FEN;
+  const startFen = game.initialFen || game.startFen || STANDARD_START_FEN;
   game.fen = prev ? prev.fen : startFen;
   game.turn = game.fen.split(' ')[1] || 'w';
   game.status = 'active';
