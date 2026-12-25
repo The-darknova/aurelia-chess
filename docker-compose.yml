@@ -10,7 +10,9 @@ services:
       - PORT=3847
       - HOST=0.0.0.0
       - TRUST_PROXY=${TRUST_PROXY:-1}
+      - TRUST_CF_CONNECTING_IP=${TRUST_CF_CONNECTING_IP:-0}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
     read_only: true
     cap_drop:
       - ALL
