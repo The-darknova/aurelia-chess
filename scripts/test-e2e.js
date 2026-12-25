@@ -298,6 +298,60 @@ async function runTests() {
       assert.strictEqual(after.data.lastMove.thought, 'SQLite WAL test');
     });
 
+    // 9. robots.txt, SPA route status codes, and 404 handling (#8)
+    await step('robots.txt, SPA route allowlist, and 404 responses (#8)', async () => {
+      const robots = await req('GET', '/robots.txt');
+      assert.strictEqual(robots.status, 200);
+      assert.ok(robots.headers['content-type'].includes('text/plain'));
+      assert.ok(robots.text.includes('User-agent: *'));
+      assert.ok(robots.text.includes('Allow: /'));
+      assert.ok(robots.text.includes('Disallow: /api/'));
+
+      const home = await req('GET', '/');
+      assert.strictEqual(home.status, 200);
+      assert.ok(home.headers['content-type'].includes('text/html'));
+
+      for (const route of ['/connect', '/rankings', '/history', '/game/opera1858']) {
+        const res = await req('GET', route);
+        assert.strictEqual(res.status, 200, `Expected 200 for ${route}`);
+        assert.ok(res.headers['content-type'].includes('text/html'), `Expected text/html for ${route}`);
+      }
+
+      const missingPage = await req('GET', '/does-not-exist', null, { 'If-None-Match': home.headers.etag });
+      assert.strictEqual(missingPage.status, 404);
+      assert.ok(missingPage.headers['content-type'].includes('text/html'));
+      assert.ok(missingPage.text.includes('<!DOCTYPE html>'));
+
+      for (const missingAsset of ['/sitemap.xml', '/missing.js', '/missing.css']) {
+        const res = await req('GET', missingAsset);
+        assert.strictEqual(res.status, 404, `Expected 404 for ${missingAsset}`);
+        assert.ok(res.headers['content-type'].includes('text/plain'), `Expected text/plain 404 for ${missingAsset}`);
+      }
+
+      const missingApi = await req('GET', '/api/does-not-exist');
+      assert.strictEqual(missingApi.status, 404);
+    });
+
+    // 10. Open Graph, Twitter Card, and theme-color metadata (#12)
+    await step('Open Graph, Twitter Card, and theme-color meta tags (#12)', async () => {
+      const home = await req('GET', '/');
+      assert.strictEqual(home.status, 200);
+      assert.ok(home.text.includes('<meta name="theme-color" content="#181512" />'));
+      assert.ok(home.text.includes('property="og:title"'));
+      assert.ok(home.text.includes('property="og:description"'));
+      assert.ok(home.text.includes('property="og:type" content="website"'));
+      assert.ok(home.text.includes('name="twitter:card" content="summary_large_image"'));
+      assert.ok(home.text.includes('name="twitter:title"'));
+      assert.ok(home.text.includes('name="twitter:description"'));
+
+      const ogImg = home.text.match(/property="og:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
+      const twImg = home.text.match(/name="twitter:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
+      assert.ok(ogImg && ogImg === twImg, 'Expected hashed hero-chess.jpg in og:image and twitter:image');
+      const imgRes = await req('GET', ogImg);
+      assert.strictEqual(imgRes.status, 200);
+      assert.strictEqual(imgRes.headers['content-type'], 'image/jpeg');
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {

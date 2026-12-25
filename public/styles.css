@@ -2121,6 +2121,38 @@ pre.code-block {
   .board-shell { padding: 6px; border-radius: 12px; }
   .pieces-layer, .annotations-layer { inset: 6px; }
   .annotations-layer { width: calc(100% - 12px); height: calc(100% - 12px); }
+  .data-table { font-size: 0.8rem; }
+  .data-table th {
+    padding: 10px 8px;
+    font-size: 0.62rem;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+  }
+  .data-table td {
+    padding: 10px 8px;
+  }
+  .data-table .col-type,
+  .data-table .col-winrate,
+  .data-table .col-think,
+  .data-table .col-model {
+    display: none;
+  }
+  .data-table .rank-num {
+    font-size: 1.05rem;
+  }
+  .data-table .rank-player-cell {
+    gap: 8px;
+  }
+  .data-table .rank-player-name {
+    max-width: 132px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .data-table .col-record {
+    white-space: nowrap;
+    font-size: 0.72rem;
+  }
 }
 
 /* ---------- Below-the-Fold Containment, Skeletons, Filters & A11y ---------- */

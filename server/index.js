@@ -148,10 +148,12 @@ function buildStaticCache(dir) {
   const vendorAndCss = [];
   const appScripts = [];
   const htmlFiles = [];
+  const staticTxtFiles = [];
 
   for (const f of files) {
     if (BINARY_MIME_TYPES[f.ext]) binaries.push(f);
     else if (f.ext === '.html') htmlFiles.push(f);
+    else if (f.ext === '.txt') staticTxtFiles.push(f);
     else if (TEXT_MIME_TYPES[f.ext]) {
       if (f.urlPath.startsWith('/vendor/') || f.ext === '.css') vendorAndCss.push(f);
       else appScripts.push(f);
@@ -185,6 +187,12 @@ function buildStaticCache(dir) {
   for (const f of htmlFiles) {
     const rewritten = rewriteAssetRefs(fs.readFileSync(f.full, 'utf8'), assetManifest);
     const buf = Buffer.from(rewritten, 'utf8');
+    registerStaticAsset(f.urlPath, buf, TEXT_MIME_TYPES[f.ext], { compressible: true, hashedUrl: null });
+  }
+
+  // Pass 4: Plain-text root metadata files (e.g. robots.txt), served unhashed as text/plain
+  for (const f of staticTxtFiles) {
+    const buf = fs.readFileSync(f.full);
     registerStaticAsset(f.urlPath, buf, TEXT_MIME_TYPES[f.ext], { compressible: true, hashedUrl: null });
   }
 }
@@ -1499,12 +1507,39 @@ app.use(express.static(PUBLIC_DIR, {
   },
 }));
 
+const SPA_ROUTE_RE = /^\/(|connect|rankings|history|game\/[^/]+)$/;
+const ASSET_EXT_RE = /\.[a-z0-9]{1,8}$/i;
+
 app.use((req, res, next) => {
-  if (req.path.startsWith('/api/') || req.path.startsWith('/ws')) return next();
+  if (req.path.startsWith('/api/') || req.path === '/api' || req.path.startsWith('/ws')) return next();
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+  }
+
+  const isKnownRoute = SPA_ROUTE_RE.test(req.path);
+  if (!isKnownRoute && ASSET_EXT_RE.test(req.path)) {
+    return res.status(404).type('text/plain; charset=utf-8').send('Not found');
+  }
+
   const indexAsset = staticCache.get('/index.html');
+  if (isKnownRoute) {
+    if (indexAsset) {
+      sendCachedStatic(req, res, indexAsset);
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+  }
+
+  // Unknown non-asset route: return HTTP 404 with SPA shell (never 304) so client renders 404 view
+  res.status(404);
   if (indexAsset) {
-    sendCachedStatic(req, res, indexAsset);
-    return;
+    res.setHeader('Content-Type', indexAsset.contentType);
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+    res.setHeader('Content-Length', indexAsset.raw.length);
+    return req.method === 'HEAD' ? res.end() : res.end(indexAsset.raw);
   }
   res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
