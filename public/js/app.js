@@ -176,11 +176,16 @@
       : `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`;
   }
 
+  function premovesEnabled() {
+    return localStorage.getItem('aurelia_premoves') !== 'false';
+  }
+
   function openSettingsPopover() {
     if (popoverRoot.innerHTML) { popoverRoot.innerHTML = ''; return; }
     const curBoard = localStorage.getItem('aurelia_board_theme') || 'walnut';
     const curPiece = localStorage.getItem('aurelia_piece_style') || 'sculpted';
     const curSound = window.AureliaSound.preset;
+    const curPremoves = premovesEnabled();
 
     popoverRoot.innerHTML = `
       <div class="popover-menu" id="settings-popover" role="dialog" aria-label="Board and acoustic settings">
@@ -217,8 +222,14 @@
           </div>
         </div>
         <div class="field">
-          <label>Volume — ${Math.round(window.AureliaSound.volume * 100)}%</label>
+          <label id="vol-label">Volume - ${Math.round(window.AureliaSound.volume * 100)}%</label>
           <input type="range" id="vol-slider" min="0" max="1" step="0.05" value="${window.AureliaSound.volume}" />
+        </div>
+        <div class="field">
+          <label style="display:flex;align-items:center;justify-content:space-between;text-transform:none;letter-spacing:0;color:var(--text-secondary);font-size:0.82rem;cursor:pointer;">
+            <span>Enable premoves</span>
+            <input type="checkbox" id="premoves-toggle" ${curPremoves ? 'checked' : ''} style="width:auto;accent-color:var(--brass);" />
+          </label>
         </div>
       </div>
     `;
@@ -245,7 +256,14 @@
     });
     popoverRoot.querySelector('#vol-slider').addEventListener('input', (e) => {
       window.AureliaSound.setVolume(e.target.value);
-      popoverRoot.querySelector('.field:last-child label').textContent = `Volume — ${Math.round(e.target.value * 100)}%`;
+      const volLabel = popoverRoot.querySelector('#vol-label');
+      if (volLabel) volLabel.textContent = `Volume - ${Math.round(e.target.value * 100)}%`;
+    });
+    popoverRoot.querySelector('#premoves-toggle').addEventListener('change', (e) => {
+      const enabled = Boolean(e.target.checked);
+      localStorage.setItem('aurelia_premoves', enabled ? 'true' : 'false');
+      activeBoardRef?.setPremovesEnabled(enabled);
+      activeBoardRef?.onPremoveToggle?.(enabled);
     });
   }
 
@@ -750,7 +768,7 @@
                   <button class="cam-btn" data-cam="2d">2D</button>
                 </div>
                 <span class="perf-pill" id="th-perf-pill" style="visibility:hidden;" title="Last move engine latency">⚡ 0ms</span>
-                <span class="live-indicator ${game.status}" id="th-status-badge">
+                <span class="live-indicator ${game.status}" id="th-status-badge" role="status" aria-live="polite">
                   ${game.status === 'active' ? '<span class="live-dot"></span>LIVE' : game.status === 'waiting' ? '<span class="live-dot"></span>WAITING' : esc(game.result || 'FINISHED')}
                 </span>
                 <button class="btn btn-secondary btn-sm" id="th-copy-url">Copy Watch URL</button>
@@ -775,6 +793,7 @@
             </div>
             <div class="tab-content" id="th-tab-body"></div>
             <div class="sidebar-footer">
+              <div class="draw-offer-banner" id="th-draw-banner" style="display:none;" role="status" aria-live="polite"></div>
               <div class="scrubber-row">
                 <button class="icon-btn" id="sc-first" title="Start position">|◄</button>
                 <button class="icon-btn" id="sc-prev" title="Previous move">◄</button>
@@ -796,11 +815,21 @@
       </div>
     `;
 
+    let disposed = false;
+    let ws = null;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    let wsState = game.status === 'finished' ? 'closed' : 'connecting';
+    let resignConfirmTimer = null;
+    let resignArmed = false;
+    let submittingPremove = false;
+
     const boardMount = document.getElementById('th-board-mount');
     const board = new window.ChessBoardView(boardMount, {
       fen: game.fen,
       flipped,
       showEvalBar: true,
+      premovesEnabled: premovesEnabled(),
       getLegalMoves: (sq) => {
         try {
           const c = new window.Chess(getShownState().fen);
@@ -810,7 +839,7 @@
       onMove: async (mv) => {
         if (viewPly !== game.moveHistory.length) return;
         try {
-          const seatToken = pickSeatToken(game);
+          const seatToken = pickSeatToken(game, getHumanSeatSide(game));
           const res = await api(`/api/games/${encodeURIComponent(game.id)}/move`, {
             method: 'POST',
             headers: seatToken ? { 'x-seat-token': seatToken } : {},
@@ -829,6 +858,9 @@
         }
       },
     });
+    board.onPremoveToggle = (enabled) => {
+      board.setPremoveMode(enabled && canQueuePremove(), getPremoveSides());
+    };
     activeBoardRef = board;
 
     function getShownState() {
@@ -849,6 +881,40 @@
     function hasControlToken() {
       const t = getGameTokens(game.id);
       return Boolean(t && (t.white || t.black || t.human || t.creator));
+    }
+
+    function getHumanSeatSide(g) {
+      const t = getGameTokens(g.id);
+      if (!t) return null;
+      if (g.players.white.type === 'human' && (t.white || t.human)) return 'white';
+      if (g.players.black.type === 'human' && (t.black || t.human)) return 'black';
+      return null;
+    }
+
+    function getPremoveSides() {
+      const humanSide = getHumanSeatSide(game);
+      return humanSide ? [humanSide === 'white' ? 'w' : 'b'] : [];
+    }
+
+    function canQueuePremove() {
+      if (!premovesEnabled()) return false;
+      if (game.status !== 'active') return false;
+      if (viewPly !== game.moveHistory.length) return false;
+      const humanSide = getHumanSeatSide(game);
+      if (!humanSide) return false;
+      const activeSide = game.turn === 'w' ? 'white' : 'black';
+      return humanSide !== activeSide;
+    }
+
+    function getIncomingDrawOffer(g) {
+      if (!g || g.status !== 'active' || (g.drawOffer !== 'white' && g.drawOffer !== 'black')) return null;
+      const t = getGameTokens(g.id);
+      if (!t) return null;
+      const receiver = g.drawOffer === 'white' ? 'black' : 'white';
+      if (!t[receiver]) return null;
+      // Avoid showing a human creator their own outgoing draw offer in human_vs_agent games
+      if (g.players[receiver].type !== 'human' && g.players[g.drawOffer].type === 'human') return null;
+      return { side: receiver, offerer: g.drawOffer, token: t[receiver] };
     }
 
     function canHumanMoveNow() {
@@ -1160,9 +1226,70 @@
       }
     }
 
+    function renderStatusBadge() {
+      const badge = document.getElementById('th-status-badge');
+      if (!badge) return;
+      if (game.status === 'finished') {
+        badge.className = 'live-indicator finished';
+        badge.textContent = game.result || 'FINISHED';
+      } else if (wsState === 'reconnecting') {
+        badge.className = 'live-indicator reconnecting';
+        badge.innerHTML = '<span class="live-dot"></span>Reconnecting...';
+      } else if (game.status === 'active') {
+        badge.className = 'live-indicator active';
+        badge.innerHTML = '<span class="live-dot"></span>LIVE';
+      } else {
+        badge.className = 'live-indicator waiting';
+        badge.innerHTML = '<span class="live-dot"></span>WAITING';
+      }
+    }
+
+    function renderDrawOfferBanner() {
+      const el = document.getElementById('th-draw-banner');
+      if (!el) return;
+      const incoming = getIncomingDrawOffer(game);
+      if (!incoming) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+        return;
+      }
+      const offererName = game.players[incoming.offerer]?.name || incoming.offerer;
+      el.style.display = 'flex';
+      el.innerHTML = `
+        <span class="draw-offer-text">${esc(offererName)} offered a draw</span>
+        <div class="draw-offer-actions">
+          <button class="btn btn-primary btn-sm" id="th-draw-accept">Accept Draw</button>
+          <button class="btn btn-ghost btn-sm" id="th-draw-decline">Decline</button>
+        </div>
+      `;
+      el.querySelector('#th-draw-accept').onclick = async () => {
+        try {
+          const res = await api(`/api/games/${encodeURIComponent(game.id)}/draw`, {
+            method: 'POST',
+            headers: { 'x-seat-token': incoming.token },
+            body: JSON.stringify({ action: 'accept' }),
+          });
+          handleIncomingGame(res.game, null, false);
+          toast('Draw accepted!');
+        } catch (err) { toast(err.message); }
+      };
+      el.querySelector('#th-draw-decline').onclick = async () => {
+        try {
+          const res = await api(`/api/games/${encodeURIComponent(game.id)}/draw`, {
+            method: 'POST',
+            headers: { 'x-seat-token': incoming.token },
+            body: JSON.stringify({ action: 'decline' }),
+          });
+          handleIncomingGame(res.game, null, false);
+          toast('Draw declined');
+        } catch (err) { toast(err.message); }
+      };
+    }
+
     function syncBoardFromView(animate = true, sound = false) {
       const shown = getShownState();
       board.setInteractive(canHumanMoveNow(), overrideMode ? ['w', 'b'] : [game.turn]);
+      board.setPremoveMode(canQueuePremove(), getPremoveSides());
       board.setState({
         fen: shown.fen,
         lastMove: shown.lastMove,
@@ -1175,31 +1302,85 @@
       renderPlates();
       renderThoughtBanner();
       renderTabBody();
+      renderDrawOfferBanner();
       renderResultOverlayIfDone();
+      renderStatusBadge();
+      const titleEl = document.getElementById('th-title');
+      if (titleEl) titleEl.textContent = game.title;
+    }
 
-      const badge = document.getElementById('th-status-badge');
-      if (badge) {
-        badge.className = `live-indicator ${game.status}`;
-        badge.innerHTML = game.status === 'active'
-          ? '<span class="live-dot"></span>LIVE'
-          : game.status === 'waiting'
-          ? '<span class="live-dot"></span>WAITING'
-          : esc(game.result || 'FINISHED');
+    async function maybeExecutePremove() {
+      const pm = board.premove;
+      if (!pm || submittingPremove || game.status !== 'active') return;
+      const humanSide = getHumanSeatSide(game);
+      const turnSide = game.turn === 'w' ? 'white' : 'black';
+      if (!humanSide || humanSide !== turnSide) return;
+
+      board.clearPremove();
+      if (!premovesEnabled()) return;
+
+      let legal = null;
+      try {
+        const c = new window.Chess(game.fen);
+        const moveObj = { from: pm.from, to: pm.to };
+        if (pm.promotion) moveObj.promotion = pm.promotion;
+        legal = c.move(moveObj);
+      } catch (_) {
+        legal = null;
       }
-      document.getElementById('th-title').textContent = game.title;
+      if (!legal) return;
+
+      submittingPremove = true;
+      try {
+        const seatToken = pickSeatToken(game, humanSide);
+        const res = await api(`/api/games/${encodeURIComponent(game.id)}/move`, {
+          method: 'POST',
+          headers: seatToken ? { 'x-seat-token': seatToken } : {},
+          body: JSON.stringify({
+            move: { from: legal.from, to: legal.to, promotion: legal.promotion || undefined },
+          }),
+        });
+        if (!disposed) handleIncomingGame(res.game, res.move, true);
+      } catch (_) {
+        if (!disposed) syncBoardFromView(false);
+      } finally {
+        submittingPremove = false;
+      }
     }
 
     function handleIncomingGame(updated, moveEntry, sound = true) {
       const wasAtEnd = viewPly === game.moveHistory.length;
       const prevLen = game.moveHistory.length;
+      const prevTurn = game.turn;
       game = updated;
       thinkingSide = null;
+
+      if (game.status === 'finished') {
+        resetResignConfirm();
+        clearReconnectTimer();
+        board.clearPremove();
+      } else if (game.moveHistory.length < prevLen) {
+        board.clearPremove();
+      }
+
       if (wasAtEnd && game.moveHistory.length >= prevLen) {
         viewPly = game.moveHistory.length;
         syncBoardFromView(true, sound && Boolean(moveEntry));
       } else {
         renderTabBody();
         renderPlates();
+        renderDrawOfferBanner();
+        renderStatusBadge();
+      }
+
+      if (
+        !disposed &&
+        !submittingPremove &&
+        board.premove &&
+        game.status === 'active' &&
+        game.turn !== prevTurn
+      ) {
+        maybeExecutePremove();
       }
     }
 
@@ -1263,9 +1444,22 @@
     if (!canControl) {
       [takebackBtn, drawBtn, resignBtn].forEach((b) => { if (b) b.style.display = 'none'; });
     }
+    function resetResignConfirm() {
+      if (resignConfirmTimer) {
+        clearTimeout(resignConfirmTimer);
+        resignConfirmTimer = null;
+      }
+      resignArmed = false;
+      if (resignBtn) {
+        resignBtn.textContent = 'Resign';
+        resignBtn.classList.remove('confirming');
+        resignBtn.removeAttribute('aria-label');
+      }
+    }
     takebackBtn.onclick = async () => {
       try {
-        const tok = pickSeatToken(game);
+        const tok = pickSeatToken(game, getHumanSeatSide(game));
+        board.clearPremove();
         const res = await api(`/api/games/${encodeURIComponent(game.id)}/takeback`, {
           method: 'POST',
           headers: tok ? { 'x-seat-token': tok } : {},
@@ -1278,20 +1472,29 @@
     };
     drawBtn.onclick = async () => {
       try {
-        const tok = pickSeatToken(game);
+        const tok = pickSeatToken(game, getHumanSeatSide(game));
         const res = await api(`/api/games/${encodeURIComponent(game.id)}/draw`, {
           method: 'POST',
           headers: tok ? { 'x-seat-token': tok } : {},
           body: JSON.stringify({ action: 'offer' }),
         });
         handleIncomingGame(res.game, null, false);
-        toast(res.game.status === 'finished' ? 'Draw accepted!' : 'Draw offer sent / declined');
+        toast(res.game.status === 'finished' ? 'Draw accepted!' : (res.game.drawOffer ? 'Draw offer sent' : 'Draw offer declined'));
       } catch (err) { toast(err.message); }
     };
     resignBtn.onclick = async () => {
       if (game.status === 'finished') return;
+      if (!resignArmed) {
+        resignArmed = true;
+        resignBtn.textContent = 'Confirm?';
+        resignBtn.classList.add('confirming');
+        resignBtn.setAttribute('aria-label', 'Confirm resign');
+        resignConfirmTimer = setTimeout(resetResignConfirm, 4000);
+        return;
+      }
+      resetResignConfirm();
       try {
-        const tok = pickSeatToken(game);
+        const tok = pickSeatToken(game, getHumanSeatSide(game));
         const res = await api(`/api/games/${encodeURIComponent(game.id)}/resign`, {
           method: 'POST',
           headers: tok ? { 'x-seat-token': tok } : {},
@@ -1315,32 +1518,118 @@
     // Initial render
     syncBoardFromView(false, false);
 
-    // Connect WebSocket for live updates (compact delta payloads)
+    // Connect WebSocket with capped jittered exponential backoff and state resync
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${wsProto}//${window.location.host}/ws?gameId=${encodeURIComponent(game.id)}`);
-    ws.onmessage = (ev) => {
+    const wsUrl = `${wsProto}//${window.location.host}/ws?gameId=${encodeURIComponent(game.id)}`;
+
+    function clearReconnectTimer() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    }
+
+    function scheduleReconnect() {
+      if (disposed || reconnectTimer || game.status === 'finished') return;
+      wsState = 'reconnecting';
+      renderStatusBadge();
+      const baseDelay = Math.min(10_000, 1000 * Math.pow(2, reconnectAttempt));
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
+      const jitter = Math.round(baseDelay * (0.15 * Math.random()));
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWs();
+      }, baseDelay + jitter);
+    }
+
+    function connectWs() {
+      if (disposed || game.status === 'finished') return;
+      clearReconnectTimer();
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (ws.readyState === 0 || ws.readyState === 1) ws.close();
+        } catch (_) {}
+      }
+
+      let socket;
       try {
-        const msg = JSON.parse(ev.data);
-        if (msg.event === 'game:move') {
-          if (msg.payload?.move && msg.payload?.patch) {
-            const mv = msg.payload.move;
-            const exists = game.moveHistory.some((h) => h.ply === mv.ply);
-            const nextHistory = exists ? game.moveHistory : [...game.moveHistory, mv];
-            const merged = { ...game, ...msg.payload.patch, moveHistory: nextHistory };
-            handleIncomingGame(merged, exists ? null : mv, !exists);
-          } else if (msg.payload?.game) {
-            handleIncomingGame(msg.payload.game, msg.payload.move, true);
+        socket = new WebSocket(wsUrl);
+      } catch (_) {
+        scheduleReconnect();
+        return;
+      }
+      ws = socket;
+
+      socket.onopen = () => {
+        if (disposed || socket !== ws) return;
+        reconnectAttempt = 0;
+        wsState = 'connected';
+        renderStatusBadge();
+      };
+
+      socket.onmessage = (ev) => {
+        if (disposed || socket !== ws) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.event === 'game:init' && msg.payload) {
+            const prevLen = game.moveHistory.length;
+            const incoming = msg.payload;
+            const hasNewMoves = Array.isArray(incoming.moveHistory) && incoming.moveHistory.length > prevLen;
+            handleIncomingGame(incoming, hasNewMoves ? incoming.lastMove : null, hasNewMoves && prevLen > 0);
+          } else if (msg.event === 'game:move') {
+            if (msg.payload?.move && msg.payload?.patch) {
+              const mv = msg.payload.move;
+              const exists = game.moveHistory.some((h) => h.ply === mv.ply);
+              const nextHistory = exists ? game.moveHistory : [...game.moveHistory, mv];
+              const merged = { ...game, ...msg.payload.patch, moveHistory: nextHistory };
+              handleIncomingGame(merged, exists ? null : mv, !exists);
+            } else if (msg.payload?.game) {
+              handleIncomingGame(msg.payload.game, msg.payload.move, true);
+            }
+          } else if (msg.event === 'game:update' && msg.payload?.game) {
+            handleIncomingGame(msg.payload.game, null, false);
+          } else if (msg.event === 'game:thinking' && msg.payload?.side) {
+            thinkingSide = msg.payload.side;
+            renderPlates();
+          } else if (msg.event === 'board:annotate' && msg.payload?.annotations) {
+            board.setAnnotations(msg.payload.annotations);
           }
-        } else if (msg.event === 'game:update' && msg.payload?.game) {
-          handleIncomingGame(msg.payload.game, null, false);
-        } else if (msg.event === 'game:thinking' && msg.payload?.side) {
-          thinkingSide = msg.payload.side;
-          renderPlates();
-        } else if (msg.event === 'board:annotate' && msg.payload?.annotations) {
-          board.setAnnotations(msg.payload.annotations);
+        } catch (_) {}
+      };
+
+      socket.onerror = () => {};
+
+      socket.onclose = () => {
+        if (disposed || socket !== ws) return;
+        ws = null;
+        if (game.status === 'finished') {
+          wsState = 'closed';
+          renderStatusBadge();
+          return;
         }
-      } catch (_) {}
+        scheduleReconnect();
+      };
+    }
+
+    const onNetworkOnline = () => {
+      if (disposed || game.status === 'finished') return;
+      if (!ws || ws.readyState > 1) {
+        reconnectAttempt = 0;
+        connectWs();
+      }
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') onNetworkOnline();
+    };
+
+    window.addEventListener('online', onNetworkOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    connectWs();
 
     // Live clock ticking display
     if (clockInterval) clearInterval(clockInterval);
@@ -1356,11 +1645,22 @@
       }
     }, 1000);
 
-    // Keyboard shortcuts for Theater scrubbing & flipping
+    // Keyboard shortcuts for Theater scrubbing, flipping & cancelling premove/confirm
     const onTheaterKey = (e) => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
       if (modalRoot.innerHTML) return;
+      if (e.key === 'Escape') {
+        if (board.premove) {
+          e.preventDefault();
+          board.clearPremove();
+        }
+        if (resignArmed) {
+          e.preventDefault();
+          resetResignConfirm();
+        }
+        return;
+      }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         stopReplay();
@@ -1397,10 +1697,24 @@
     window.addEventListener('keydown', onTheaterKey);
 
     activeCleanup = () => {
+      disposed = true;
+      clearReconnectTimer();
+      resetResignConfirm();
       stopReplay();
       window.removeEventListener('keydown', onTheaterKey);
+      window.removeEventListener('online', onNetworkOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (clockInterval) { clearInterval(clockInterval); clockInterval = null; }
-      try { ws.close(); } catch (_) {}
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          ws.close();
+        } catch (_) {}
+        ws = null;
+      }
       board.destroy();
       activeBoardRef = null;
     };

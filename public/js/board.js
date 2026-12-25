@@ -79,8 +79,16 @@
 
       this.onMove = opts.onMove || null;
       this.onAnnotate = opts.onAnnotate || null;
+      this.onPremoveChange = opts.onPremoveChange || null;
       this.getLegalMoves = opts.getLegalMoves || (() => []);
       this.showEvalBar = opts.showEvalBar !== false;
+      this.premovesEnabled = opts.premovesEnabled !== undefined
+        ? Boolean(opts.premovesEnabled)
+        : localStorage.getItem('aurelia_premoves') !== 'false';
+      this.premoveMode = false;
+      this.premoveSides = [];
+      this.premove = null;
+      this._cancelledPremoveOnRightDown = false;
 
       this.fen = opts.fen || 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
       this.lastMove = null;
@@ -236,11 +244,104 @@
     setInteractive(val, allowedSides = null) {
       this.interactive = Boolean(val);
       if (allowedSides) this.allowedSides = allowedSides;
-      if (!this.interactive) {
+      if (!this.interactive && !this.premoveMode) {
         this.selectedSq = null;
         this.legalFromSelected = [];
         this.updateSquareHighlights();
       }
+    }
+
+    setPremovesEnabled(val) {
+      this.premovesEnabled = Boolean(val);
+      if (!this.premovesEnabled) {
+        this.clearPremove();
+        if (!this.interactive) {
+          this.selectedSq = null;
+          this.legalFromSelected = [];
+          this.updateSquareHighlights();
+        }
+      }
+    }
+
+    setPremoveMode(val, sides = null) {
+      this.premoveMode = Boolean(val);
+      if (sides) this.premoveSides = sides;
+      if (!this.premoveMode && !this.interactive) {
+        this.selectedSq = null;
+        this.legalFromSelected = [];
+        this.updateSquareHighlights();
+      }
+    }
+
+    setPremove(pm) {
+      this.premove = pm && pm.from && pm.to ? { from: pm.from, to: pm.to, promotion: pm.promotion || undefined } : null;
+      this.selectedSq = null;
+      this.legalFromSelected = [];
+      this.updateSquareHighlights();
+      this.onPremoveChange?.(this.premove);
+    }
+
+    clearPremove() {
+      const had = Boolean(this.premove || (this.premoveMode && this.selectedSq));
+      this.premove = null;
+      if (!this.interactive) {
+        this.selectedSq = null;
+        this.legalFromSelected = [];
+      }
+      if (had) {
+        this.updateSquareHighlights();
+        this.onPremoveChange?.(null);
+      }
+    }
+
+    getPremoveTargets(fromSq, piece) {
+      if (!fromSq || !piece) return [];
+      const fi = FILES.indexOf(fromSq[0]);
+      const ri = Number(fromSq[1]) - 1;
+      if (fi < 0 || ri < 0 || ri > 7) return [];
+      const targets = [];
+      const pushIfValid = (nf, nr) => {
+        if (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) {
+          targets.push({ from: fromSq, to: FILES[nf] + (nr + 1) });
+        }
+      };
+
+      if (piece.type === 'p') {
+        const dir = piece.color === 'w' ? 1 : -1;
+        const startRank = piece.color === 'w' ? 1 : 6;
+        pushIfValid(fi, ri + dir);
+        if (ri === startRank) pushIfValid(fi, ri + 2 * dir);
+        // Allow diagonal targets for premoving recaptures or en passant
+        pushIfValid(fi - 1, ri + dir);
+        pushIfValid(fi + 1, ri + dir);
+      } else if (piece.type === 'n') {
+        const jumps = [[1, 2], [2, 1], [-1, 2], [-2, 1], [1, -2], [2, -1], [-1, -2], [-2, -1]];
+        for (const [df, dr] of jumps) pushIfValid(fi + df, ri + dr);
+      } else if (piece.type === 'k') {
+        for (let df = -1; df <= 1; df++) {
+          for (let dr = -1; dr <= 1; dr++) {
+            if (df !== 0 || dr !== 0) pushIfValid(fi + df, ri + dr);
+          }
+        }
+        const homeRank = piece.color === 'w' ? 0 : 7;
+        if (fi === 4 && ri === homeRank) {
+          pushIfValid(6, homeRank);
+          pushIfValid(2, homeRank);
+        }
+      } else {
+        const dirs = [];
+        if (piece.type === 'b' || piece.type === 'q') dirs.push([1, 1], [1, -1], [-1, 1], [-1, -1]);
+        if (piece.type === 'r' || piece.type === 'q') dirs.push([1, 0], [-1, 0], [0, 1], [0, -1]);
+        for (const [df, dr] of dirs) {
+          for (let step = 1; step < 8; step++) {
+            const nf = fi + df * step;
+            const nr = ri + dr * step;
+            if (nf < 0 || nf > 7 || nr < 0 || nr > 7) break;
+            targets.push({ from: fromSq, to: FILES[nf] + (nr + 1) });
+          }
+        }
+      }
+      return targets;
     }
 
     updateEvalBar(cpWhite) {
@@ -306,7 +407,7 @@
       for (const sq of this.dirtySquares) {
         const el = this.squareEls[sq];
         if (!el) continue;
-        el.classList.remove('last-move', 'selected', 'in-check', 'drop-hover');
+        el.classList.remove('last-move', 'selected', 'in-check', 'drop-hover', 'premove');
         const hints = el.querySelectorAll('.legal-dot, .legal-ring');
         for (let i = 0; i < hints.length; i++) hints[i].remove();
       }
@@ -320,6 +421,17 @@
         if (this.lastMove.to && this.squareEls[this.lastMove.to]) {
           this.squareEls[this.lastMove.to].classList.add('last-move');
           this.dirtySquares.add(this.lastMove.to);
+        }
+      }
+
+      if (this.premove) {
+        if (this.premove.from && this.squareEls[this.premove.from]) {
+          this.squareEls[this.premove.from].classList.add('premove');
+          this.dirtySquares.add(this.premove.from);
+        }
+        if (this.premove.to && this.squareEls[this.premove.to]) {
+          this.squareEls[this.premove.to].classList.add('premove');
+          this.dirtySquares.add(this.premove.to);
         }
       }
 
@@ -399,6 +511,13 @@
       this.updateEvalBar(evalCpWhite);
 
       const changed = prevFen !== fen;
+      if (changed && this.dragState) {
+        this.dragState.el.classList.remove('dragging');
+        if (this.dragState.hoverSq && this.squareEls[this.dragState.hoverSq]) {
+          this.squareEls[this.dragState.hoverSq].classList.remove('drop-hover');
+        }
+        this.dragState = null;
+      }
       this.syncPieces(fen, changed && animate ? lastMove : null, changed && animate);
       this.updateSquareHighlights();
 
@@ -865,24 +984,45 @@
         if (!sq) return;
 
         if (e.button === 2) {
+          if (this.premove) {
+            this.clearPremove();
+            this._cancelledPremoveOnRightDown = true;
+            this.rightDragStart = null;
+            return;
+          }
+          this._cancelledPremoveOnRightDown = false;
           this.rightDragStart = { sq, color: this.getModColor(e) };
           return;
         }
 
         this.clearAnnotations();
-        if (!this.interactive) return;
+        const inPremove = !this.interactive && this.premoveMode && this.premovesEnabled;
+        if (!this.interactive && !inPremove) return;
 
         const turnColor = this.fen.split(' ')[1] || 'w';
         const piece = this.currentMap[sq];
 
         if (this.selectedSq && this.legalFromSelected.some((m) => m.to === sq)) {
-          this.attemptMove(this.selectedSq, sq);
+          if (inPremove) {
+            const mover = this.currentMap[this.selectedSq];
+            const isPromo = mover && mover.type === 'p' && (sq[1] === '8' || sq[1] === '1');
+            this.setPremove({ from: this.selectedSq, to: sq, promotion: isPromo ? 'q' : undefined });
+            global.AureliaSound?.playSelect();
+          } else {
+            this.attemptMove(this.selectedSq, sq);
+          }
           return;
         }
 
-        if (piece && piece.color === turnColor && this.allowedSides.includes(turnColor)) {
+        const selectable = inPremove
+          ? (piece && this.premoveSides.includes(piece.color))
+          : (piece && piece.color === turnColor && this.allowedSides.includes(turnColor));
+
+        if (selectable) {
           this.selectedSq = sq;
-          this.legalFromSelected = this.getLegalMoves(sq);
+          this.legalFromSelected = inPremove
+            ? this.getPremoveTargets(sq, piece)
+            : this.getLegalMoves(sq);
           this.updateSquareHighlights();
           global.AureliaSound?.playSelect();
 
@@ -895,12 +1035,16 @@
               startY: e.clientY,
               moved: false,
               hoverSq: null,
+              isPremove: inPremove,
             };
             el.classList.add('dragging');
             this.stage.classList.remove('parallax-active');
             this.shell.setPointerCapture?.(e.pointerId);
           }
         } else {
+          if (inPremove && this.premove) {
+            this.clearPremove();
+          }
           this.selectedSq = null;
           this.legalFromSelected = [];
           this.updateSquareHighlights();
@@ -933,26 +1077,32 @@
       this._onPointerUp = (e) => {
         const sq = this.sqFromPointer(e);
 
-        if (e.button === 2 && this.rightDragStart) {
-          const { sq: startSq, color } = this.rightDragStart;
-          this.rightDragStart = null;
-          if (sq) {
-            const item = sq === startSq
-              ? { type: 'circle', from: sq, color }
-              : { type: 'arrow', from: startSq, to: sq, color };
-            const idx = this.annotations.findIndex(
-              (a) => a.type === item.type && a.from === item.from && a.to === item.to
-            );
-            if (idx >= 0) this.annotations.splice(idx, 1);
-            else this.annotations.push(item);
-            this.renderAnnotations();
-            this.onAnnotate?.(this.annotations);
+        if (e.button === 2) {
+          if (this._cancelledPremoveOnRightDown) {
+            this._cancelledPremoveOnRightDown = false;
+            return;
+          }
+          if (this.rightDragStart) {
+            const { sq: startSq, color } = this.rightDragStart;
+            this.rightDragStart = null;
+            if (sq) {
+              const item = sq === startSq
+                ? { type: 'circle', from: sq, color }
+                : { type: 'arrow', from: startSq, to: sq, color };
+              const idx = this.annotations.findIndex(
+                (a) => a.type === item.type && a.from === item.from && a.to === item.to
+              );
+              if (idx >= 0) this.annotations.splice(idx, 1);
+              else this.annotations.push(item);
+              this.renderAnnotations();
+              this.onAnnotate?.(this.annotations);
+            }
           }
           return;
         }
 
         if (!this.dragState) return;
-        const { sq: fromSq, el, moved, hoverSq } = this.dragState;
+        const { sq: fromSq, el, moved, hoverSq, isPremove } = this.dragState;
         this.dragState = null;
         el.classList.remove('dragging');
         if (hoverSq && this.squareEls[hoverSq]) {
@@ -962,7 +1112,15 @@
         if (moved && sq && sq !== fromSq) {
           const ok = this.legalFromSelected.some((m) => m.to === sq);
           if (ok) {
-            this.attemptMove(fromSq, sq);
+            if (isPremove) {
+              const mover = this.currentMap[fromSq];
+              const isPromo = mover && mover.type === 'p' && (sq[1] === '8' || sq[1] === '1');
+              this.positionEl(el, fromSq);
+              this.setPremove({ from: fromSq, to: sq, promotion: isPromo ? 'q' : undefined });
+              global.AureliaSound?.playSelect();
+            } else {
+              this.attemptMove(fromSq, sq);
+            }
             return;
           }
         }

@@ -971,6 +971,16 @@ button {
   z-index: 1;
 }
 
+.square.premove::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgba(92, 138, 198, 0.46);
+  box-shadow: inset 0 0 0 2px rgba(130, 178, 238, 0.72);
+  pointer-events: none;
+  z-index: 1;
+}
+
 .square.in-check::before {
   content: '';
   position: absolute;
@@ -1443,6 +1453,22 @@ button {
   border-color: var(--border-subtle);
 }
 
+.live-indicator.reconnecting {
+  background: rgba(212, 148, 72, 0.18);
+  color: #f0bc75;
+  border-color: rgba(212, 148, 72, 0.48);
+}
+
+[data-theme="alabaster"] .live-indicator.reconnecting {
+  background: rgba(168, 108, 32, 0.14);
+  color: #8c5714;
+  border-color: rgba(168, 108, 32, 0.42);
+}
+
+.live-indicator.reconnecting .live-dot {
+  animation: liveBlink 0.9s infinite;
+}
+
 .live-dot {
   width: 6px;
   height: 6px;
@@ -1618,6 +1644,42 @@ button {
   flex-direction: column;
   gap: 8px;
   background: var(--bg-inset);
+}
+
+.draw-offer-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--brass-soft);
+  border: 1px solid var(--brass-border);
+  font-size: 0.8rem;
+}
+
+.draw-offer-text {
+  color: var(--brass-bright);
+  font-weight: 600;
+}
+
+.draw-offer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-danger.confirming {
+  background: rgba(194, 89, 79, 0.34);
+  color: #ffd5d1;
+  border-color: rgba(226, 98, 86, 0.8);
+}
+
+[data-theme="alabaster"] .btn-danger.confirming {
+  background: #b93c32;
+  color: #fff6f4;
+  border-color: #962b22;
 }
 
 .scrubber-row {

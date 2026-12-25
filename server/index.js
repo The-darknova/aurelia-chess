@@ -1234,6 +1234,9 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
   }
 
   const action = body.action || 'offer';
+  if (!['offer', 'accept', 'decline'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid draw action (expected offer, accept, or decline)' });
+  }
   const side = (role === 'white' || role === 'black')
     ? role
     : (body.side === 'white' || body.side === 'black' ? body.side : (game.turn === 'w' ? 'white' : 'black'));
@@ -1256,7 +1259,10 @@ app.post('/api/games/:id/draw', rlMutate, (req, res) => {
         game.drawOffer = null;
       }
     }
-  } else if (action === 'accept' && game.drawOffer && game.drawOffer !== side) {
+  } else if (action === 'accept') {
+    if (!game.drawOffer || game.drawOffer === side) {
+      return res.status(400).json({ error: 'No opposing draw offer to accept' });
+    }
     clearEngineTimer(game.id);
     game.status = 'finished';
     game.result = '1/2-1/2';
