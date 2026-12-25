@@ -1947,6 +1947,59 @@ async function runTests() {
       assert.strictEqual((await req('DELETE', `/api/games/${hve.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
+    // 24. Issue #36: OpenAPI schema and /agents.md document deletion and timeout contracts
+    await step('OpenAPI schema and /agents.md align with game deletion and timeout contracts (#36)', async () => {
+      const specRes = await req('GET', '/api/openapi.json');
+      assert.strictEqual(specRes.status, 200);
+      const spec = specRes.data;
+      assert.strictEqual(spec.openapi, '3.0.3');
+
+      const summarySchema = spec.components.schemas.GameSummary.properties;
+      assert.deepStrictEqual(summarySchema.status.enum, ['waiting', 'active', 'finished', 'deleted']);
+      assert.match(summarySchema.status.description, /lobby:update/i);
+      assert.strictEqual(summarySchema.deleted.type, 'boolean');
+      assert.ok(!spec.components.schemas.Game.properties.status.enum.includes('deleted'));
+      assert.ok(!spec.components.schemas.CompactState.properties.status.enum.includes('deleted'));
+
+      const wait404 = spec.paths['/api/games/{id}/wait'].post.responses['404'];
+      assert.match(wait404.description, /deleted/i);
+      const wait404Schema = wait404.content['application/json'].schema;
+      assert.deepStrictEqual(wait404Schema.required, ['error']);
+      assert.strictEqual(wait404Schema.properties.error.type, 'string');
+      assert.strictEqual(wait404Schema.properties.id.type, 'string');
+      assert.strictEqual(wait404Schema.properties.deleted.type, 'boolean');
+
+      for (const endpoint of ['/api/games/{id}/resign', '/api/games/{id}/draw']) {
+        const resp400 = spec.paths[endpoint].post.responses['400'];
+        assert.match(resp400.description, /clock/i);
+        assert.match(resp400.description, /timeout/i);
+        const schema = resp400.content['application/json'].schema;
+        assert.deepStrictEqual(schema.required, ['error']);
+        assert.strictEqual(schema.properties.error.type, 'string');
+        assert.deepStrictEqual(schema.properties.result.enum, ['1-0', '0-1']);
+        assert.deepStrictEqual(schema.properties.endReason.enum, ['timeout']);
+        assert.strictEqual(schema.properties.game.$ref, '#/components/schemas/Game');
+      }
+      assert.match(spec.paths['/api/games/{id}/resign'].post.responses['400'].description, /already finished/i);
+      assert.match(spec.paths['/api/games/{id}/draw'].post.responses['400'].description, /invalid action/i);
+      assert.match(spec.paths['/api/games/{id}/draw'].post.responses['400'].description, /no opposing offer/i);
+
+      const eventsDesc = spec.paths['/api/games/{id}/events'].get.responses['200'].description;
+      for (const ev of ['game:init', 'game:move', 'game:update', 'game:thinking', 'board:annotate', 'game:deleted']) {
+        assert.ok(eventsDesc.includes(ev), `SSE description missing ${ev}`);
+      }
+      assert.ok(eventsDesc.includes('{ id, deleted: true }'), 'SSE description must include game:deleted payload shape');
+
+      for (const docPath of ['/agents.md', '/api/agents/docs']) {
+        const docRes = await req('GET', docPath);
+        assert.strictEqual(docRes.status, 200);
+        const md = docRes.text;
+        for (const snippet of ['game:deleted', 'lobby:update', 'summary.status: "deleted"', '404', '"deleted": true', '/api/games/{id}/resign', '/api/games/{id}/draw', 'endReason: "timeout"']) {
+          assert.ok(md.includes(snippet), `${docPath} missing ${snippet}`);
+        }
+      }
+    });
+
     const elapsed = Math.round(performance.now() - t0);
     console.log(`\nAll ${passed} E2E suites passed in ${elapsed}ms.`);
   } finally {
