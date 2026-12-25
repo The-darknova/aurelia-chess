@@ -18,7 +18,7 @@ const path = require('path');
 const http = require('http');
 const zlib = require('zlib');
 const assert = require('assert');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const WebSocket = require('ws');
 
 const { chooseBestMove, evaluateFenFast } = require('../server/engine');
@@ -273,7 +273,144 @@ async function runTests() {
       assert.strictEqual((await req('DELETE', `/api/games/${gWs.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
     });
 
-    // 7. Rate limiting
+    // 7. OpenAPI spec + MCP stdio ping/tools/list/create (#10, #14)
+    await step('OpenAPI & MCP advertise bullet timeControl + fen, and MCP handles ping', async () => {
+      const expectedTcs = ['unlimited', 'bullet', 'blitz', 'rapid', 'classical'];
+      const spec = await req('GET', '/api/openapi.json');
+      assert.strictEqual(spec.status, 200);
+      const apiProps = spec.data.paths['/api/games'].post.requestBody.content['application/json'].schema.properties;
+      assert.deepStrictEqual(apiProps.timeControl.enum, expectedTcs);
+      assert.strictEqual(apiProps.fen.type, 'string');
+      assert.ok(spec.data.paths['/api/games'].post.responses['400']);
+
+      const mcpInput = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'chess_create_game', arguments: { mode: 'agent_vs_agent', timeControl: 'bullet', whiteName: 'McpBulletW', blackName: 'McpBulletB' } },
+        }),
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 4,
+          method: 'tools/call',
+          params: { name: 'chess_create_game', arguments: { mode: 'agent_vs_agent', fen: '4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1', whiteName: 'McpFenW', blackName: 'McpFenB' } },
+        }),
+      ].join('\n') + '\n';
+
+      const mcpRaw = execFileSync(process.execPath, [path.join(ROOT, 'mcp-server.js')], {
+        input: mcpInput,
+        env: { ...process.env, AURELIA_API_URL: `http://127.0.0.1:${PORT}` },
+        encoding: 'utf8',
+      });
+      const mcpLines = mcpRaw.trim().split('\n').map((l) => JSON.parse(l));
+      const pingResp = mcpLines.find((m) => m.id === 1);
+      const listResp = mcpLines.find((m) => m.id === 2);
+      const bulletResp = mcpLines.find((m) => m.id === 3);
+      const fenResp = mcpLines.find((m) => m.id === 4);
+
+      assert.deepStrictEqual(pingResp, { jsonrpc: '2.0', id: 1, result: {} });
+      const createTool = listResp.result.tools.find((t) => t.name === 'chess_create_game');
+      assert.deepStrictEqual(createTool.inputSchema.properties.timeControl.enum, expectedTcs);
+      assert.strictEqual(createTool.inputSchema.properties.fen.type, 'string');
+
+      assert.ok(!bulletResp.result.isError);
+      const bulletGame = JSON.parse(bulletResp.result.content[0].text);
+      assert.strictEqual(bulletGame.game.timeControl.label, 'Bullet 1+1');
+      assert.strictEqual(bulletGame.game.timeControl.initialMs, 60000);
+      assert.strictEqual(bulletGame.unrated, false);
+
+      assert.ok(!fenResp.result.isError);
+      const fenGame = JSON.parse(fenResp.result.content[0].text);
+      assert.strictEqual(fenGame.unrated, true);
+      assert.strictEqual(fenGame.game.fen, '4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1');
+
+      assert.strictEqual((await req('DELETE', `/api/games/${bulletGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+      assert.strictEqual((await req('DELETE', `/api/games/${fenGame.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+    });
+
+    // 8. Custom starting FEN validation, state, takeback, and unrated Elo persistence (#14)
+    let customFenId = null;
+    let customFenTokens = null;
+    let lbBeforeRestart = null;
+    const customFenPos = '4k3/8/8/8/8/8/3R4/4K3 w - - 0 1';
+    await step('Custom starting FEN validation, starting state, takeback, and 10+ ply unrated setup', async () => {
+      const badStr = await req('POST', '/api/games', { fen: 'not-a-fen' });
+      assert.strictEqual(badStr.status, 400);
+      assert.ok(badStr.data?.error && /FEN/i.test(badStr.data.error));
+
+      const badType = await req('POST', '/api/games', { fen: 12345 });
+      assert.strictEqual(badType.status, 400);
+
+      const noKing = await req('POST', '/api/games', { fen: '8/8/8/8/8/8/8/8 w - - 0 1' });
+      assert.strictEqual(noKing.status, 400);
+
+      const alreadyMate = await req('POST', '/api/games', { fen: '4k3/4Q3/4K3/8/8/8/8/8 b - - 0 1' });
+      assert.strictEqual(alreadyMate.status, 400);
+
+      const stdFen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+      const stdGame = await req('POST', '/api/games', { mode: 'agent_vs_agent', fen: stdFen, whiteName: 'StdW', blackName: 'StdB' });
+      assert.strictEqual(stdGame.status, 201);
+      assert.strictEqual(stdGame.data.unrated, false);
+      assert.strictEqual(stdGame.data.game.unrated, false);
+      assert.strictEqual((await req('DELETE', `/api/games/${stdGame.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      lbBeforeRestart = (await req('GET', '/api/leaderboard')).data.leaderboard;
+
+      const blackToMoveFen = '4k3/8/8/8/8/8/3Q4/4K3 b - - 0 1';
+      const bFirst = await req('POST', '/api/games', { mode: 'agent_vs_agent', fen: blackToMoveFen, whiteName: 'BFirstW', blackName: 'BFirstB' });
+      assert.strictEqual(bFirst.status, 201);
+      assert.strictEqual(bFirst.data.unrated, true);
+      const bState = await req('GET', `/api/games/${bFirst.data.id}/state`);
+      assert.strictEqual(bState.data.fen, blackToMoveFen);
+      assert.strictEqual(bState.data.startFen, blackToMoveFen);
+      assert.strictEqual(bState.data.turn, 'black');
+      assert.strictEqual(bState.data.unrated, true);
+      assert.strictEqual((await req('DELETE', `/api/games/${bFirst.data.id}`, null, { 'x-admin-key': 'ci_admin_secret_key' })).status, 200);
+
+      const cf = await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        fen: customFenPos,
+        whiteName: 'FenUnratedW',
+        blackName: 'FenUnratedB',
+      });
+      assert.strictEqual(cf.status, 201);
+      assert.strictEqual(cf.data.unrated, true);
+      assert.strictEqual(cf.data.game.fen, customFenPos);
+      assert.strictEqual(cf.data.game.startFen, customFenPos);
+      customFenId = cf.data.id;
+      customFenTokens = { w: cf.data.whiteToken, b: cf.data.blackToken };
+
+      const st = await req('GET', `/api/games/${customFenId}/state`);
+      assert.strictEqual(st.status, 200);
+      assert.strictEqual(st.data.fen, customFenPos);
+      assert.strictEqual(st.data.startFen, customFenPos);
+      assert.strictEqual(st.data.unrated, true);
+
+      // Verify takeback replays cleanly from custom startFen
+      assert.strictEqual((await req('POST', `/api/games/${customFenId}/move`, { move: 'Rd3' }, { 'x-seat-token': customFenTokens.w })).status, 200);
+      const tb = await req('POST', `/api/games/${customFenId}/takeback`, {}, { 'x-seat-token': customFenTokens.w });
+      assert.strictEqual(tb.status, 200);
+      assert.strictEqual(tb.data.game.fen, customFenPos);
+      assert.strictEqual(tb.data.game.moveCount, 0);
+
+      // Play 10 plies so Elo anti-farming 10-ply gate is passed and only unrated guard prevents Elo change
+      const seq = [
+        ['w', 'Rd3'], ['b', 'Ke7'],
+        ['w', 'Kd2'], ['b', 'Ke6'],
+        ['w', 'Rd4'], ['b', 'Ke5'],
+        ['w', 'Kd3'], ['b', 'Ke6'],
+        ['w', 'Re4+'], ['b', 'Kd5'],
+      ];
+      for (const [side, mv] of seq) {
+        const mr = await req('POST', `/api/games/${customFenId}/move`, { move: mv }, { 'x-seat-token': customFenTokens[side] });
+        assert.strictEqual(mr.status, 200, `Move ${mv} failed: ${mr.text}`);
+      }
+    });
+
+    // 9. Rate limiting
     await step('Rate limiting returns 429 with Retry-After', async () => {
       let saw429 = false;
       for (let i = 0; i < 8; i++) {
@@ -287,8 +424,8 @@ async function runTests() {
       assert.ok(saw429, 'Expected 429 after exceeding demo duel rate limit');
     });
 
-    // 8. SQLite restart persistence
-    await step('SQLite WAL persistence across server restart', async () => {
+    // 10. SQLite restart persistence & custom-FEN unrated Elo guard
+    await step('SQLite WAL persistence and custom-FEN unrated Elo across server restart', async () => {
       await stopServer(proc.child);
       proc = await startServer(tmpDir);
       const after = await req('GET', `/api/games/${persistId}`);
@@ -296,6 +433,20 @@ async function runTests() {
       assert.strictEqual(after.data.moveCount, 1);
       assert.strictEqual(after.data.lastMove.san, 'd4');
       assert.strictEqual(after.data.lastMove.thought, 'SQLite WAL test');
+
+      const cfAfter = await req('GET', `/api/games/${customFenId}/state`);
+      assert.strictEqual(cfAfter.status, 200);
+      assert.strictEqual(cfAfter.data.unrated, true);
+      assert.strictEqual(cfAfter.data.startFen, customFenPos);
+      assert.strictEqual(cfAfter.data.ply, 10);
+
+      const resignCf = await req('POST', `/api/games/${customFenId}/resign`, {}, { 'x-seat-token': customFenTokens.b });
+      assert.strictEqual(resignCf.status, 200);
+      assert.strictEqual(resignCf.data.game.winner, 'white');
+
+      const lbAfter = (await req('GET', '/api/leaderboard')).data.leaderboard;
+      assert.ok(!lbAfter.some((p) => p.name === 'FenUnratedW' || p.name === 'FenUnratedB'), 'Custom-FEN game must not create leaderboard entries after restart');
+      assert.deepStrictEqual(lbAfter, lbBeforeRestart);
     });
 
     const elapsed = Math.round(performance.now() - t0);

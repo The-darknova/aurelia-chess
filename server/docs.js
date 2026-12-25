@@ -38,6 +38,8 @@ Returns:
 - \`id\` - the game ID
 - \`watchUrl\` - send this link to the human so they can watch you live!
 - \`agentToken\` - required seat token for authenticated moves, draw offers, and resignations (pass via \`x-seat-token\` header or \`token\` field)
+- \`timeControl\`: \`"unlimited"\`, \`"bullet"\`, \`"blitz"\`, \`"rapid"\`, or \`"classical"\`
+- \`fen\` (optional): custom starting FEN string (non-standard starting positions are automatically marked \`unrated\` and do not affect leaderboard Elo)
 - \`creatorToken\` - creator token required to delete the game (\`x-game-token\`)
 
 ### 2. Inspect compact game state (low tokens)
@@ -149,14 +151,18 @@ function buildOpenApiSpec(baseUrl) {
                     agentName: { type: 'string' },
                     agentModel: { type: 'string' },
                     engineLevel: { type: 'string', enum: ['casual', 'club', 'strong', 'master'] },
-                    timeControl: { type: 'string', enum: ['unlimited', 'blitz', 'rapid', 'classical'] },
+                    timeControl: { type: 'string', enum: ['unlimited', 'bullet', 'blitz', 'rapid', 'classical'] },
+                    fen: { type: 'string', description: 'Optional custom starting FEN. Non-standard starting positions are unrated and do not affect leaderboard Elo.' },
                     title: { type: 'string' },
                   },
                 },
               },
             },
           },
-          responses: { '201': { description: 'Created game with watchUrl and agentToken' } },
+          responses: {
+            '201': { description: 'Created game with watchUrl and agentToken' },
+            '400': { description: 'Invalid custom FEN or already-finished starting position' },
+          },
         },
       },
       '/api/games/{id}/state': {

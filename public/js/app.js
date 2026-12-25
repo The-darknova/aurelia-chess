@@ -321,6 +321,14 @@
               <button class="seg-btn" data-val="rapid">10+5</button>
             </div>
           </div>
+          <details class="fen-collapse" id="nm-fen-details">
+            <summary class="fen-summary" id="nm-fen-summary">Custom Starting FEN <span class="fen-summary-meta">(Optional · Unrated)</span></summary>
+            <div class="fen-collapse-body field">
+              <label for="nm-fen">Starting FEN</label>
+              <input type="text" id="nm-fen" placeholder="e.g. 4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1" autocomplete="off" spellcheck="false" aria-describedby="nm-fen-feedback" />
+              <div class="fen-feedback" id="nm-fen-feedback" role="status" aria-live="polite">Leave blank for the standard opening position.</div>
+            </div>
+          </details>
           <label style="display:flex;align-items:center;gap:8px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
             <input type="checkbox" id="nm-unlisted" style="width:auto;" />
             Unlisted match (hidden from public History, link-only)
@@ -361,23 +369,89 @@
     wireSeg('nm-level', (v) => (level = v));
     wireSeg('nm-tc', (v) => (tc = v));
 
-    modalRoot.querySelector('#nm-start').onclick = async () => {
-      const btn = modalRoot.querySelector('#nm-start');
+    const fenInput = modalRoot.querySelector('#nm-fen');
+    const fenFeedback = modalRoot.querySelector('#nm-fen-feedback');
+    const fenSummary = modalRoot.querySelector('#nm-fen-summary');
+    const startBtn = modalRoot.querySelector('#nm-start');
+
+    const validateFenField = () => {
+      const raw = fenInput.value.trim();
+      fenFeedback.classList.remove('valid', 'invalid');
+      fenInput.removeAttribute('aria-invalid');
+      startBtn.disabled = false;
+      fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta">(Optional · Unrated)</span>';
+      if (!raw) {
+        fenFeedback.textContent = 'Leave blank for the standard opening position.';
+        return { ok: true, fen: null };
+      }
+      if (!window.Chess) {
+        fenFeedback.textContent = 'Chess validator loading...';
+        return { ok: true, fen: raw };
+      }
+      let parsed;
+      try {
+        parsed = new window.Chess(raw);
+      } catch (err) {
+        const detail = String(err.message || 'could not parse position').replace(/^Invalid FEN:\s*/i, '');
+        fenFeedback.classList.add('invalid');
+        fenFeedback.textContent = `Invalid FEN: ${detail}`;
+        fenInput.setAttribute('aria-invalid', 'true');
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null };
+      }
+      if (parsed.isCheckmate() || parsed.isStalemate()) {
+        fenFeedback.classList.add('invalid');
+        fenFeedback.textContent = 'Invalid starting FEN: position is already finished (checkmate or stalemate).';
+        fenInput.setAttribute('aria-invalid', 'true');
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta invalid">(Invalid)</span>';
+        startBtn.disabled = true;
+        return { ok: false, fen: null };
+      }
+      const canonical = parsed.fen();
+      fenFeedback.classList.add('valid');
+      fenInput.setAttribute('aria-invalid', 'false');
+      if (canonical === START_FEN) {
+        fenFeedback.textContent = 'Valid standard starting position (rated).';
+      } else {
+        const stm = parsed.turn() === 'w' ? 'White' : 'Black';
+        fenFeedback.textContent = `Valid custom position (${stm} to move · unrated).`;
+        fenSummary.innerHTML = 'Custom Starting FEN <span class="fen-summary-meta valid">(Custom · Unrated)</span>';
+      }
+      return { ok: true, fen: canonical };
+    };
+    fenInput.addEventListener('input', validateFenField);
+    if (!window.Chess) {
+      waitForChess().then(() => {
+        if (modalRoot.contains(fenInput)) validateFenField();
+      });
+    }
+
+    startBtn.onclick = async () => {
+      const check = validateFenField();
+      if (!check.ok) {
+        modalRoot.querySelector('#nm-fen-details').open = true;
+        fenInput.focus();
+        return;
+      }
+      const btn = startBtn;
       btn.textContent = 'Starting…';
       btn.disabled = true;
       try {
         const name = modalRoot.querySelector('#nm-name').value.trim() || 'Guest Player';
         const unlisted = Boolean(modalRoot.querySelector('#nm-unlisted')?.checked);
+        const payload = {
+          mode: 'human_vs_engine',
+          humanName: name,
+          humanSide: side,
+          engineLevel: level,
+          timeControl: tc,
+          unlisted,
+        };
+        if (check.fen) payload.fen = check.fen;
         const res = await api('/api/games', {
           method: 'POST',
-          body: JSON.stringify({
-            mode: 'human_vs_engine',
-            humanName: name,
-            humanSide: side,
-            engineLevel: level,
-            timeControl: tc,
-            unlisted,
-          }),
+          body: JSON.stringify(payload),
         });
         saveGameTokens(res);
         close();
@@ -741,7 +815,7 @@
             <div class="theater-meta-bar">
               <div>
                 <h1 class="theater-title" id="th-title">${esc(game.title)}</h1>
-                <div style="font-size:0.78rem;color:var(--text-muted);" id="th-subtitle">${esc(game.timeControl?.label || 'Unlimited')} · ${esc(game.mode.replace(/_/g, ' '))}</div>
+                <div style="font-size:0.78rem;color:var(--text-muted);" id="th-subtitle">${esc(game.timeControl?.label || 'Unlimited')} · ${esc(game.mode.replace(/_/g, ' '))}${game.unrated ? ' · Unrated' : ''}</div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div class="camera-pill" id="th-cam-pill" role="group" aria-label="Camera angle">
@@ -832,8 +906,16 @@
     activeBoardRef = board;
 
     function getShownState() {
+      const baseFen = game.startFen || START_FEN;
       if (viewPly === 0) {
-        return { fen: START_FEN, lastMove: null, evalCpWhite: 0, inCheck: false, isCheckmate: false };
+        const atInit = game.moveHistory.length === 0;
+        return {
+          fen: baseFen,
+          lastMove: null,
+          evalCpWhite: atInit ? (game.evalCpWhite || 0) : 0,
+          inCheck: atInit ? Boolean(game.inCheck) : false,
+          isCheckmate: atInit ? Boolean(game.isCheckmate) : false,
+        };
       }
       const m = game.moveHistory[Math.min(viewPly, game.moveHistory.length) - 1];
       if (!m) return { fen: game.fen, lastMove: null, evalCpWhite: 0, inCheck: game.inCheck, isCheckmate: game.isCheckmate };

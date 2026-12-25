@@ -18,6 +18,7 @@ const DATA_DIR = process.env.AURELIA_DATA_DIR || path.join(__dirname, '..', 'dat
 const DB_PATH = path.join(DATA_DIR, 'aurelia.db');
 const LEGACY_JSON_PATH = path.join(DATA_DIR, 'store.json');
 const CACHE_MAX = 256;
+const DEFAULT_START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 const SEED_PLAYERS = [
   { id: 'engine-master', name: 'Aurelia Master', type: 'engine', model: 'Aurelia AlphaBeta d4', elo: 2050, wins: 14, draws: 3, losses: 1, totalThinkMs: 18400, moves: 480, color: '#c9a45c' },
@@ -177,7 +178,9 @@ class Store {
         updated_at TEXT NOT NULL,
         updated_at_ms INTEGER NOT NULL,
         creator_token TEXT,
-        unlisted INTEGER NOT NULL DEFAULT 0
+        unlisted INTEGER NOT NULL DEFAULT 0,
+        start_fen TEXT,
+        unrated INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS moves (
@@ -214,6 +217,12 @@ class Store {
     if (!cols.has('unlisted')) {
       this.db.exec('ALTER TABLE games ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0');
     }
+    if (!cols.has('start_fen')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN start_fen TEXT');
+    }
+    if (!cols.has('unrated')) {
+      this.db.exec('ALTER TABLE games ADD COLUMN unrated INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   _prepareStatements() {
@@ -224,12 +233,12 @@ class Store {
           id, title, mode, status, result, end_reason, winner,
           fen, pgn, turn, engine_level, move_count, last_san,
           time_control_json, players_json, clocks_json, draw_offer,
-          created_at, updated_at, updated_at_ms, creator_token, unlisted
+          created_at, updated_at, updated_at_ms, creator_token, unlisted, start_fen, unrated
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?
         )
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title,
@@ -251,7 +260,9 @@ class Store {
           updated_at = excluded.updated_at,
           updated_at_ms = excluded.updated_at_ms,
           creator_token = COALESCE(excluded.creator_token, games.creator_token),
-          unlisted = excluded.unlisted
+          unlisted = excluded.unlisted,
+          start_fen = COALESCE(excluded.start_fen, games.start_fen),
+          unrated = excluded.unrated
       `),
       getGame: this.db.prepare('SELECT * FROM games WHERE id = ?'),
       listGames: this.db.prepare('SELECT * FROM games WHERE unlisted = 0 ORDER BY updated_at_ms DESC LIMIT ?'),
@@ -399,7 +410,9 @@ class Store {
       game.updatedAt,
       updatedAtMs,
       game.creatorToken || null,
-      game.unlisted ? 1 : 0
+      game.unlisted ? 1 : 0,
+      game.startFen || DEFAULT_START_FEN,
+      game.unrated ? 1 : 0
     );
   }
 
@@ -427,6 +440,8 @@ class Store {
       updatedAtMs: row.updated_at_ms,
       creatorToken: row.creator_token || null,
       unlisted: Boolean(row.unlisted),
+      startFen: row.start_fen || DEFAULT_START_FEN,
+      unrated: Boolean(row.unrated || (row.start_fen && row.start_fen !== DEFAULT_START_FEN)),
     };
     if (moveHistory !== null) {
       game.moveHistory = moveHistory;
@@ -471,7 +486,9 @@ class Store {
     const mode = opts.mode || 'agent_vs_engine';
     const engineLevel = opts.engineLevel || 'club';
     const timeControl = opts.timeControl || { initialMs: 0, incrementMs: 0, label: 'Unlimited' };
-    const startFen = opts.fen || new Chess().fen();
+    const rawFen = typeof opts.fen === 'string' && opts.fen.trim() ? opts.fen.trim() : null;
+    const startFen = rawFen ? new Chess(rawFen).fen() : DEFAULT_START_FEN;
+    const isCustomFen = startFen !== DEFAULT_START_FEN;
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -514,6 +531,8 @@ class Store {
       updatedAtMs: nowMs,
       creatorToken: makeToken(),
       unlisted: Boolean(opts.unlisted),
+      startFen,
+      unrated: Boolean(opts.unrated || isCustomFen),
     };
 
     if (mode === 'agent_vs_agent' && (!game.players.white.joined || !game.players.black.joined)) {
@@ -625,7 +644,14 @@ class Store {
   }
 
   recordResult(game) {
-    if (!game || !game.result || game.mode === 'demo' || game.mode === 'showcase') return;
+    if (
+      !game ||
+      !game.result ||
+      game.mode === 'demo' ||
+      game.mode === 'showcase' ||
+      game.unrated ||
+      (game.startFen && game.startFen !== DEFAULT_START_FEN)
+    ) return;
     // Require at least 10 plies (5 full moves) to prevent 0-move resign Elo farming
     if (!game.moveHistory || game.moveHistory.length < 10) return;
     const wEntry = this.ensureLeaderboardEntry(game.players.white);
@@ -698,4 +724,4 @@ class Store {
   }
 }
 
-module.exports = { Store, makeId, makeToken, DB_PATH };
+module.exports = { Store, makeId, makeToken, DB_PATH, DEFAULT_START_FEN };
