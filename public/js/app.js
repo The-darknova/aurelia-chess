@@ -764,6 +764,7 @@
             <div class="thought-banner" id="th-thought-banner">
               <span class="thought-quote" style="color:var(--text-muted);">Waiting for the opening move…</span>
             </div>
+            <div id="th-live-announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
           </div>
 
           <aside class="theater-sidebar">
@@ -1189,14 +1190,54 @@
       document.getElementById('th-title').textContent = game.title;
     }
 
+    function announceText(text) {
+      const el = document.getElementById('th-live-announce');
+      if (!el || !text) return;
+      el.textContent = '';
+      requestAnimationFrame(() => {
+        if (el.isConnected) el.textContent = text;
+      });
+    }
+
+    function announceMove(moveEntry) {
+      if (!moveEntry) return;
+      const who = moveEntry.color === 'w' ? 'White' : 'Black';
+      const parts = [`${who} played ${moveEntry.san}`];
+      const isMate = Boolean(game.isCheckmate || (moveEntry.san && moveEntry.san.includes('#')));
+      const isCheck = Boolean(!isMate && (moveEntry.inCheck || (moveEntry.san && moveEntry.san.includes('+'))));
+      if (isMate) {
+        parts.push('Checkmate');
+      } else if (isCheck) {
+        parts.push('Check');
+      } else if (game.status === 'finished' && game.endReason === 'stalemate') {
+        parts.push('Stalemate');
+      } else if (game.status === 'finished' && game.result === '1/2-1/2') {
+        parts.push('Draw');
+      } else if (game.status === 'finished' && game.endReason === 'resignation') {
+        parts.push('Resignation');
+      }
+      announceText(parts.join('. '));
+    }
+
     function handleIncomingGame(updated, moveEntry, sound = true) {
       const wasAtEnd = viewPly === game.moveHistory.length;
       const prevLen = game.moveHistory.length;
+      const prevStatus = game.status;
       game = updated;
       thinkingSide = null;
       if (wasAtEnd && game.moveHistory.length >= prevLen) {
         viewPly = game.moveHistory.length;
         syncBoardFromView(true, sound && Boolean(moveEntry));
+        if (moveEntry) {
+          announceMove(moveEntry);
+        } else if (prevStatus !== 'finished' && game.status === 'finished') {
+          if (game.winner) {
+            const wName = game.winner === 'white' ? 'White' : 'Black';
+            announceText(`Game over. ${wName} wins by ${(game.endReason || 'finish').replace(/_/g, ' ')}.`);
+          } else {
+            announceText(`Game over. Draw by ${(game.endReason || 'agreement').replace(/_/g, ' ')}.`);
+          }
+        }
       } else {
         renderTabBody();
         renderPlates();
@@ -1360,6 +1401,7 @@
     const onTheaterKey = (e) => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.target && typeof e.target.closest === 'function' && e.target.closest('.board-grid')) return;
       if (modalRoot.innerHTML) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();

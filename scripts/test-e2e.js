@@ -122,8 +122,8 @@ async function runTests() {
   try {
     proc = await startServer(tmpDir);
 
-    // 2. Security headers & strict CSP
-    await step('Security headers, strict CSP, and hidden x-powered-by', async () => {
+    // 2. Security headers, strict CSP, and baseline HTML accessibility hooks (#11)
+    await step('Security headers, strict CSP, hidden x-powered-by, and HTML a11y hooks', async () => {
       const root = await req('GET', '/');
       assert.strictEqual(root.status, 200);
       assert.strictEqual(root.headers['x-powered-by'], undefined);
@@ -132,6 +132,9 @@ async function runTests() {
       assert.strictEqual(root.headers['referrer-policy'], 'no-referrer');
       assert.ok(root.headers['content-security-policy'].includes("script-src 'self'"));
       assert.ok(!root.headers['content-security-policy'].includes("script-src 'self' 'unsafe-inline'"));
+      assert.ok(/<a[^>]+href="#app"[^>]+class="skip-link"[^>]*>Skip to main content<\/a>/.test(root.text), 'Missing skip-to-content link targeting #app');
+      assert.ok(/<main[^>]+id="app"[^>]+tabindex="-1"/.test(root.text), '#app must accept programmatic focus for skip link');
+      assert.ok(/id="toasts"[^>]+role="status"[^>]+aria-live="polite"/.test(root.text), '#toasts must have role="status" and aria-live="polite"');
     });
 
     // 3. Content-hashed static assets + Cloudflare CDN headers
