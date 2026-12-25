@@ -1023,14 +1023,19 @@ async function runTests() {
       }
     });
 
-    // 9. robots.txt, SPA route status codes, and 404 handling (#8)
-    await step('robots.txt, SPA route allowlist, and 404 responses (#8)', async () => {
+    // 9. robots.txt, SPA route status codes, and 404 handling (#8, #26)
+    await step('robots.txt, SPA route allowlist, and 404 responses (#8, #26)', async () => {
+      const origin = `http://127.0.0.1:${PORT}`;
       const robots = await req('GET', '/robots.txt');
       assert.strictEqual(robots.status, 200);
       assert.ok(robots.headers['content-type'].includes('text/plain'));
       assert.ok(robots.text.includes('User-agent: *'));
       assert.ok(robots.text.includes('Allow: /'));
       assert.ok(robots.text.includes('Disallow: /api/'));
+      assert.ok(robots.text.includes(`Sitemap: ${origin}/sitemap.xml`));
+      const robotsHead = await req('HEAD', '/robots.txt');
+      assert.strictEqual(robotsHead.status, 200);
+      assert.ok(robotsHead.headers['content-type'].includes('text/plain'));
 
       const home = await req('GET', '/');
       assert.strictEqual(home.status, 200);
@@ -1047,7 +1052,19 @@ async function runTests() {
       assert.ok(missingPage.headers['content-type'].includes('text/html'));
       assert.ok(missingPage.text.includes('<!DOCTYPE html>'));
 
-      for (const missingAsset of ['/sitemap.xml', '/missing.js', '/missing.css']) {
+      const missingGame = await req('GET', '/game/nonexistent-id', null, { 'If-None-Match': home.headers.etag });
+      assert.strictEqual(missingGame.status, 404);
+      assert.ok(missingGame.headers['content-type'].includes('text/html'));
+      assert.ok(missingGame.text.includes('<!DOCTYPE html>'));
+      assert.ok(missingGame.text.includes('<meta name="robots" content="noindex" />'));
+      assert.ok(!missingGame.text.includes('rel="canonical"'));
+
+      const badEncodedGame = await req('GET', '/game/bad%E0%A4%A');
+      assert.strictEqual(badEncodedGame.status, 404);
+      assert.ok(badEncodedGame.headers['content-type'].includes('text/html'));
+      assert.ok(badEncodedGame.text.includes('<!DOCTYPE html>'));
+
+      for (const missingAsset of ['/missing.js', '/missing.css']) {
         const res = await req('GET', missingAsset);
         assert.strictEqual(res.status, 404, `Expected 404 for ${missingAsset}`);
         assert.ok(res.headers['content-type'].includes('text/plain'), `Expected text/plain 404 for ${missingAsset}`);
@@ -1057,24 +1074,138 @@ async function runTests() {
       assert.strictEqual(missingApi.status, 404);
     });
 
-    // 10. Open Graph, Twitter Card, and theme-color metadata (#12)
-    await step('Open Graph, Twitter Card, and theme-color meta tags (#12)', async () => {
+    // 10. Open Graph, Twitter Card, and theme-color metadata (#12, #26)
+    await step('Open Graph, Twitter Card, canonical, and theme-color meta tags (#12, #26)', async () => {
+      const origin = `http://127.0.0.1:${PORT}`;
       const home = await req('GET', '/');
       assert.strictEqual(home.status, 200);
       assert.ok(home.text.includes('<meta name="theme-color" content="#181512" />'));
       assert.ok(home.text.includes('property="og:title"'));
       assert.ok(home.text.includes('property="og:description"'));
       assert.ok(home.text.includes('property="og:type" content="website"'));
+      assert.ok(home.text.includes('property="og:site_name" content="Aurelia Chess"'));
+      assert.ok(home.text.includes(`<meta property="og:url" content="${origin}/" />`));
+      assert.ok(home.text.includes(`<link rel="canonical" href="${origin}/" />`));
       assert.ok(home.text.includes('name="twitter:card" content="summary_large_image"'));
       assert.ok(home.text.includes('name="twitter:title"'));
       assert.ok(home.text.includes('name="twitter:description"'));
 
-      const ogImg = home.text.match(/property="og:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
-      const twImg = home.text.match(/name="twitter:image" content="(\/assets\/hero-chess\.[0-9a-f]{10}\.jpg)"/)?.[1];
-      assert.ok(ogImg && ogImg === twImg, 'Expected hashed hero-chess.jpg in og:image and twitter:image');
-      const imgRes = await req('GET', ogImg);
+      const escapedOrigin = origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const ogImg = home.text.match(new RegExp(`property="og:image" content="(${escapedOrigin}(\\/assets\\/hero-chess\\.[0-9a-f]{10}\\.jpg))"`));
+      const twImg = home.text.match(new RegExp(`name="twitter:image" content="(${escapedOrigin}\\/assets\\/hero-chess\\.[0-9a-f]{10}\\.jpg)"`));
+      assert.ok(ogImg && twImg && ogImg[1] === twImg[1], 'Expected absolute hashed hero-chess.jpg in og:image and twitter:image');
+      const imgRes = await req('GET', ogImg[2]);
       assert.strictEqual(imgRes.status, 200);
       assert.strictEqual(imgRes.headers['content-type'], 'image/jpeg');
+
+      for (const route of ['/connect', '/rankings', '/history']) {
+        const res = await req('GET', route);
+        assert.strictEqual(res.status, 200);
+        assert.ok(res.text.includes(`<meta property="og:url" content="${origin}${route}" />`), `Missing og:url on ${route}`);
+        assert.ok(res.text.includes(`<link rel="canonical" href="${origin}${route}" />`), `Missing canonical on ${route}`);
+      }
+    });
+
+    // 10b. sitemap.xml, dynamic game OG metadata, XSS escaping, and unlisted privacy (#26)
+    await step('sitemap.xml, dynamic game OG metadata, XSS escaping, and unlisted privacy (#26)', async () => {
+      const origin = `http://127.0.0.1:${PORT}`;
+
+      // Create a public listed game with HTML/attribute XSS and '$' replacement chars, then finish it
+      const xssTitle = 'Match "A" & <script>x</script> $&';
+      const xssWhite = "W's <img src=x>";
+      const xssBlack = 'B & Co';
+      const listed = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        title: xssTitle,
+        whiteName: xssWhite,
+        blackName: xssBlack,
+        unlisted: false,
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${listed.id}/resign`, {}, { 'x-seat-token': listed.whiteToken })).status, 200);
+
+      // Create an unlisted game with sentinel strings and finish it
+      const unlisted = (await req('POST', '/api/games', {
+        mode: 'agent_vs_agent',
+        title: 'SecretUnlistedTitle999',
+        whiteName: 'SecretWhiteAgent999',
+        blackName: 'SecretBlackAgent999',
+        unlisted: true,
+      })).data;
+      assert.strictEqual((await req('POST', `/api/games/${unlisted.id}/resign`, {}, { 'x-seat-token': unlisted.whiteToken })).status, 200);
+
+      // Verify /sitemap.xml (200 application/xml, valid structure, public routes + listed finished games, no unlisted)
+      const sm = await req('GET', '/sitemap.xml');
+      assert.strictEqual(sm.status, 200);
+      assert.ok(sm.headers['content-type'].includes('application/xml'), `Unexpected content-type: ${sm.headers['content-type']}`);
+      assert.ok(sm.text.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+      assert.ok(sm.text.trimEnd().endsWith('</urlset>'));
+      const openUrls = (sm.text.match(/<url>/g) || []).length;
+      const closeUrls = (sm.text.match(/<\/url>/g) || []).length;
+      assert.ok(openUrls >= 5 && openUrls === closeUrls, 'Mismatched <url> elements in sitemap.xml');
+      const locs = Array.from(sm.text.matchAll(/<loc>([^<]+)<\/loc>/g), (m) => m[1]);
+      assert.strictEqual(locs.length, openUrls, 'Every <url> must contain a clean <loc>');
+      for (const expectedPath of ['/', '/connect', '/rankings', '/history', '/game/opera1858', `/game/${listed.id}`]) {
+        assert.ok(locs.includes(`${origin}${expectedPath}`), `Missing ${expectedPath} in sitemap.xml`);
+      }
+      assert.ok(!sm.text.includes(unlisted.id), 'Unlisted game must not appear in sitemap.xml');
+      const listedBlock = sm.text.match(new RegExp(`<url>\\s*<loc>${origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/game/${listed.id}</loc>[\\s\\S]*?</url>`))?.[0] || '';
+      assert.ok(listedBlock.includes('<lastmod>'), 'Finished game entry should include <lastmod>');
+
+      const smHead = await req('HEAD', '/sitemap.xml');
+      assert.strictEqual(smHead.status, 200);
+      assert.ok(smHead.headers['content-type'].includes('application/xml'));
+
+      // Verify /game/opera1858 match-specific OG/Twitter/canonical tags
+      const opera = await req('GET', '/game/opera1858');
+      assert.strictEqual(opera.status, 200);
+      assert.ok(opera.text.includes(`<meta property="og:url" content="${origin}/game/opera1858" />`));
+      assert.ok(opera.text.includes(`<link rel="canonical" href="${origin}/game/opera1858" />`));
+      const operaOgImg = opera.text.match(/property="og:image" content="([^"]+)"/)?.[1];
+      const operaTwImg = opera.text.match(/name="twitter:image" content="([^"]+)"/)?.[1];
+      assert.ok(operaOgImg && operaOgImg === operaTwImg && operaOgImg.startsWith(`${origin}/assets/hero-chess.`));
+      assert.ok(opera.text.includes('<meta property="og:title" content="The Opera House Classic: Paul Morphy AI vs Brunswick Gambit - Aurelia Chess" />'));
+      assert.ok(opera.text.includes('<meta name="twitter:title" content="The Opera House Classic: Paul Morphy AI vs Brunswick Gambit - Aurelia Chess" />'));
+      assert.ok(opera.text.includes('<title>The Opera House Classic: Paul Morphy AI vs Brunswick Gambit - Aurelia Chess</title>'));
+      assert.ok(/property="og:description" content="[^"]*1-0[^"]*checkmate[^"]*"/.test(opera.text));
+      assert.ok(/name="twitter:description" content="[^"]*1-0[^"]*checkmate[^"]*"/.test(opera.text));
+      assert.ok(!opera.text.includes('noindex'));
+
+      // Verify HTML escaping and '$' replacement safety on listed game
+      const listedPage = await req('GET', `/game/${listed.id}`);
+      assert.strictEqual(listedPage.status, 200);
+      assert.ok(!listedPage.text.includes('<script>x</script>'), 'Unescaped script tag leaked into HTML');
+      assert.ok(!listedPage.text.includes('<img src=x>'), 'Unescaped img tag leaked into HTML');
+      assert.ok(listedPage.text.includes('&quot;A&quot; &amp; &lt;script&gt;x&lt;/script&gt; $&amp;'), 'Expected HTML-escaped title with literal $&');
+      assert.ok(listedPage.text.includes('W&#39;s &lt;img src=x&gt; vs B &amp; Co'), 'Expected HTML-escaped player names');
+      assert.strictEqual((listedPage.text.match(/property="og:title"/g) || []).length, 1, 'Expected single og:title meta tag');
+
+      // Verify unlisted game privacy: zero leak into <title> or <meta> tags
+      const unlistedPage = await req('GET', `/game/${unlisted.id}`);
+      assert.strictEqual(unlistedPage.status, 200);
+      assert.ok(!unlistedPage.text.includes('SecretUnlistedTitle999'));
+      assert.ok(!unlistedPage.text.includes('SecretWhiteAgent999'));
+      assert.ok(!unlistedPage.text.includes('SecretBlackAgent999'));
+      assert.ok(unlistedPage.text.includes('<meta property="og:title" content="Aurelia Chess - Chess Against a Different Mind" />'));
+      assert.ok(unlistedPage.text.includes('<meta name="robots" content="noindex, nofollow" />'));
+      assert.ok(!unlistedPage.text.includes('rel="canonical"'));
+      assert.ok(!unlistedPage.text.includes('property="og:url"'));
+
+      // Note: step 15 left the server running with TRUST_PROXY=1; verify sanitized X-Forwarded-* works under TRUST_PROXY=1
+      const proxyHeaders = { 'X-Forwarded-Host': 'arena.example', 'X-Forwarded-Proto': 'https' };
+      assert.ok((await req('GET', '/robots.txt', null, proxyHeaders)).text.includes('Sitemap: https://arena.example/sitemap.xml'));
+      assert.ok((await req('GET', '/sitemap.xml', null, proxyHeaders)).text.includes('<loc>https://arena.example/game/opera1858</loc>'));
+      assert.ok((await req('GET', '/game/opera1858', null, proxyHeaders)).text.includes('<link rel="canonical" href="https://arena.example/game/opera1858" />'));
+
+      // Restart with default TRUST_PROXY=0 and verify spoofed X-Forwarded-Host is ignored
+      await stopServer(proc.child);
+      proc = await startServer(tmpDir);
+      const spoofHeaders = { 'X-Forwarded-Host': 'evil.example', 'X-Forwarded-Proto': 'https' };
+      const spoofRobots = await req('GET', '/robots.txt', null, spoofHeaders);
+      assert.ok(!spoofRobots.text.includes('evil.example'));
+      const spoofSm = await req('GET', '/sitemap.xml', null, spoofHeaders);
+      assert.ok(!spoofSm.text.includes('evil.example'));
+      const spoofGame = await req('GET', '/game/opera1858', null, spoofHeaders);
+      assert.ok(!spoofGame.text.includes('evil.example'));
     });
 
     // 18. Draw offer, decline, accept, and validation (#13)

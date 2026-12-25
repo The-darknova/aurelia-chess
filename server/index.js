@@ -164,7 +164,9 @@ function buildStaticCache(dir) {
   for (const f of files) {
     if (BINARY_MIME_TYPES[f.ext]) binaries.push(f);
     else if (f.ext === '.html') htmlFiles.push(f);
-    else if (f.ext === '.txt') staticTxtFiles.push(f);
+    else if (f.ext === '.txt') {
+      if (f.urlPath !== '/robots.txt') staticTxtFiles.push(f);
+    }
     else if (TEXT_MIME_TYPES[f.ext]) {
       if (f.urlPath.startsWith('/vendor/') || f.ext === '.css') vendorAndCss.push(f);
       else appScripts.push(f);
@@ -1659,11 +1661,230 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+// ---------- Dynamic SEO Routes (/robots.txt, /sitemap.xml) & SPA HTML ----------
+const SITEMAP_GAME_LIMIT = 200;
+const SITEMAP_STATIC_ROUTES = [
+  { path: '/', changefreq: 'daily', priority: '1.0' },
+  { path: '/connect', changefreq: 'weekly', priority: '0.8' },
+  { path: '/rankings', changefreq: 'hourly', priority: '0.7' },
+  { path: '/history', changefreq: 'hourly', priority: '0.7' },
+];
+const HERO_IMAGE_PATH = assetManifest.get('/assets/hero-chess.jpg') || '/assets/hero-chess.jpg';
+const BASE_INDEX_HTML = (() => {
+  const cached = staticCache.get('/index.html');
+  if (cached) return cached.raw.toString('utf8');
+  return fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+})();
+const ROBOTS_BASE_LINES = (() => {
+  const raw = fs.readFileSync(path.join(PUBLIC_DIR, 'robots.txt'), 'utf8');
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^sitemap:/i.test(line) && !line.startsWith('#'))
+    .join('\n');
+})();
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeXml(str) {
+  return String(str ?? '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function getDynamicVaryHeader(includeEncoding = false) {
+  const parts = [];
+  if (includeEncoding) parts.push('Accept-Encoding');
+  parts.push('Host');
+  if (TRUST_PROXY) {
+    parts.push('X-Forwarded-Proto', 'X-Forwarded-Host');
+  }
+  return parts.join(', ');
+}
+
+function buildMatchMeta(game) {
+  const whiteName = String(game.players?.white?.name || 'White').trim();
+  const blackName = String(game.players?.black?.name || 'Black').trim();
+  const matchTitle = String(game.title || `${whiteName} vs ${blackName}`).trim();
+  const title = `${matchTitle}: ${whiteName} vs ${blackName} - Aurelia Chess`;
+
+  const plyCount = Array.isArray(game.moveHistory) ? game.moveHistory.length : (Number(game.moveCount) || 0);
+  const tcLabel = game.timeControl?.label ? ` (${game.timeControl.label})` : '';
+  let statusSummary;
+  if (game.status === 'finished' && game.result) {
+    const reason = game.endReason ? ` by ${String(game.endReason).replace(/_/g, ' ')}` : '';
+    statusSummary = `Final result ${game.result}${reason} in ${plyCount} plies`;
+  } else if (game.status === 'waiting') {
+    statusSummary = 'Waiting for opponent to join';
+  } else {
+    statusSummary = `Live game in progress (${plyCount} plies played)`;
+  }
+  const description = `${whiteName} vs ${blackName}${tcLabel} on Aurelia Chess. ${statusSummary}.`;
+  return { title, description };
+}
+
+function renderSpaHtml(req, { game = null, canonicalPath = null, is404 = false } = {}) {
+  const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
+  const escapedHeroUrl = escapeHtml(`${baseUrl}${HERO_IMAGE_PATH}`);
+  const isListedGame = Boolean(game && !game.unlisted && !is404);
+  const isUnlistedGame = Boolean(game && game.unlisted);
+
+  let html = BASE_INDEX_HTML;
+  // Use replacer callbacks so '$' sequences in user-controlled strings are never interpreted
+  html = html.replace(
+    /<meta property="og:image" content="[^"]*"\s*\/?>/,
+    () => `<meta property="og:image" content="${escapedHeroUrl}" />`
+  );
+  html = html.replace(
+    /<meta name="twitter:image" content="[^"]*"\s*\/?>/,
+    () => `<meta name="twitter:image" content="${escapedHeroUrl}" />`
+  );
+
+  if (isListedGame) {
+    const meta = buildMatchMeta(game);
+    const escapedTitle = escapeHtml(meta.title);
+    const escapedDesc = escapeHtml(meta.description);
+    html = html.replace(/<title>[\s\S]*?<\/title>/, () => `<title>${escapedTitle}</title>`);
+    html = html.replace(
+      /<meta name="description" content="[^"]*"\s*\/?>/,
+      () => `<meta name="description" content="${escapedDesc}" />`
+    );
+    html = html.replace(
+      /<meta property="og:title" content="[^"]*"\s*\/?>/,
+      () => `<meta property="og:title" content="${escapedTitle}" />`
+    );
+    html = html.replace(
+      /<meta property="og:description" content="[^"]*"\s*\/?>/,
+      () => `<meta property="og:description" content="${escapedDesc}" />`
+    );
+    html = html.replace(
+      /<meta name="twitter:title" content="[^"]*"\s*\/?>/,
+      () => `<meta name="twitter:title" content="${escapedTitle}" />`
+    );
+    html = html.replace(
+      /<meta name="twitter:description" content="[^"]*"\s*\/?>/,
+      () => `<meta name="twitter:description" content="${escapedDesc}" />`
+    );
+  }
+
+  const extraTags = [];
+  if (canonicalPath && !isUnlistedGame && !is404) {
+    const escapedCanonicalUrl = escapeHtml(`${baseUrl}${canonicalPath}`);
+    extraTags.push(`  <meta property="og:url" content="${escapedCanonicalUrl}" />`);
+    extraTags.push(`  <link rel="canonical" href="${escapedCanonicalUrl}" />`);
+  }
+  if (isUnlistedGame) {
+    extraTags.push('  <meta name="robots" content="noindex, nofollow" />');
+  } else if (is404) {
+    extraTags.push('  <meta name="robots" content="noindex" />');
+  }
+  if (extraTags.length) {
+    html = html.replace(
+      /<meta property="og:type" content="website"\s*\/?>/,
+      (match) => `${match}\n${extraTags.join('\n')}`
+    );
+  }
+  return html;
+}
+
+function sendDynamicHtml(req, res, html, statusCode = 200, { allow304 = true } = {}) {
+  const buf = Buffer.from(html, 'utf8');
+  const etag = `"${crypto.createHash('sha256').update(buf).digest('base64url').slice(0, 16)}"`;
+  if (allow304 && statusCode === 200 && req.headers['if-none-match'] === etag) {
+    res.status(304).end();
+    return;
+  }
+
+  res.status(statusCode);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (statusCode === 200) res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+  res.setHeader('Vary', getDynamicVaryHeader(true));
+
+  let payload = buf;
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (acceptEnc.includes('gzip')) {
+    const gz = zlib.gzipSync(buf, { level: 4 });
+    if (gz.length < buf.length) {
+      res.setHeader('Content-Encoding', 'gzip');
+      payload = gz;
+    }
+  }
+  res.setHeader('Content-Length', payload.length);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(payload);
+}
+
+// Register dynamic /robots.txt and /sitemap.xml BEFORE staticCache and express.static
+app.get('/robots.txt', (req, res) => {
+  const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
+  const body = `${ROBOTS_BASE_LINES}\nSitemap: ${baseUrl}/sitemap.xml\n`;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+  res.setHeader('Vary', getDynamicVaryHeader(false));
+  res.send(body);
+});
+
+app.get('/sitemap.xml', (req, res) => {
+  const baseUrl = getBaseUrl(req).replace(/[\r\n]/g, '');
+  const entries = [];
+  for (const route of SITEMAP_STATIC_ROUTES) {
+    entries.push(
+      `  <url>\n    <loc>${escapeXml(`${baseUrl}${route.path}`)}</loc>\n    <changefreq>${route.changefreq}</changefreq>\n    <priority>${route.priority}</priority>\n  </url>`
+    );
+  }
+
+  const finishedGames = store.listGames(SITEMAP_GAME_LIMIT, 'finished');
+  for (const game of finishedGames) {
+    if (!game || game.unlisted || game.status !== 'finished' || !game.id) continue;
+    const loc = escapeXml(`${baseUrl}/game/${encodeURIComponent(game.id)}`);
+    const ts = Date.parse(game.updatedAt || '');
+    const lastmodLine = Number.isFinite(ts)
+      ? `\n    <lastmod>${escapeXml(new Date(ts).toISOString())}</lastmod>`
+      : '';
+    entries.push(
+      `  <url>\n    <loc>${loc}</loc>${lastmodLine}\n    <changefreq>monthly</changefreq>\n    <priority>0.5</priority>\n  </url>`
+    );
+  }
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.join('\n')}\n</urlset>\n`;
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+  res.setHeader('Vary', getDynamicVaryHeader(false));
+  res.send(xml);
+});
+
+// Serve homepage dynamically so og:image, twitter:image, og:url, and canonical are absolute
+app.get(['/', '/index.html'], (req, res) => {
+  const html = renderSpaHtml(req, { canonicalPath: '/' });
+  sendDynamicHtml(req, res, html, 200, { allow304: true });
+});
+
 // ---------- Static Frontend & SPA Routing (Pre-compressed in-memory cache) ----------
 app.use((req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-  const reqPath = req.path === '/' ? '/index.html' : req.path;
-  const cached = staticCache.get(reqPath);
+  if (req.path === '/' || req.path === '/index.html' || req.path === '/robots.txt') return next();
+  const cached = staticCache.get(req.path);
   if (cached) {
     sendCachedStatic(req, res, cached);
     return;
@@ -1681,7 +1902,8 @@ app.use(express.static(PUBLIC_DIR, {
   },
 }));
 
-const SPA_ROUTE_RE = /^\/(|connect|rankings|history|game\/[^/]+)$/;
+const SPA_ROUTE_RE = /^\/(|connect|rankings|history)$/;
+const GAME_ROUTE_RE = /^\/game\/([^/]+)$/;
 const ASSET_EXT_RE = /\.[a-z0-9]{1,8}$/i;
 
 app.use((req, res, next) => {
@@ -1690,33 +1912,38 @@ app.use((req, res, next) => {
     return res.status(404).type('text/plain; charset=utf-8').send('Not found');
   }
 
+  const gameMatch = GAME_ROUTE_RE.exec(req.path);
+  if (gameMatch) {
+    let decodedId = null;
+    try {
+      decodedId = decodeURIComponent(gameMatch[1]);
+    } catch (_) {
+      decodedId = null;
+    }
+    const game = decodedId && !decodedId.includes('/') ? store.getGame(decodedId) : null;
+    if (!game) {
+      // Unknown game ID: return HTTP 404 with generic SPA shell (never 304)
+      const html = renderSpaHtml(req, { is404: true });
+      return sendDynamicHtml(req, res, html, 404, { allow304: false });
+    }
+    const canonicalPath = game.unlisted ? null : `/game/${encodeURIComponent(game.id)}`;
+    const html = renderSpaHtml(req, { game, canonicalPath, is404: false });
+    return sendDynamicHtml(req, res, html, 200, { allow304: true });
+  }
+
   const isKnownRoute = SPA_ROUTE_RE.test(req.path);
-  if (!isKnownRoute && ASSET_EXT_RE.test(req.path)) {
+  if (isKnownRoute) {
+    const html = renderSpaHtml(req, { canonicalPath: req.path });
+    return sendDynamicHtml(req, res, html, 200, { allow304: true });
+  }
+
+  if (ASSET_EXT_RE.test(req.path)) {
     return res.status(404).type('text/plain; charset=utf-8').send('Not found');
   }
 
-  const indexAsset = staticCache.get('/index.html');
-  if (isKnownRoute) {
-    if (indexAsset) {
-      sendCachedStatic(req, res, indexAsset);
-      return;
-    }
-    res.setHeader('Cache-Control', 'no-cache');
-    return res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
-  }
-
   // Unknown non-asset route: return HTTP 404 with SPA shell (never 304) so client renders 404 view
-  res.status(404);
-  if (indexAsset) {
-    res.setHeader('Content-Type', indexAsset.contentType);
-    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-    res.setHeader('CDN-Cache-Control', 'no-store');
-    res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
-    res.setHeader('Content-Length', indexAsset.raw.length);
-    return req.method === 'HEAD' ? res.end() : res.end(indexAsset.raw);
-  }
-  res.setHeader('Cache-Control', 'no-cache');
-  res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+  const html = renderSpaHtml(req, { is404: true });
+  sendDynamicHtml(req, res, html, 404, { allow304: false });
 });
 
 // Clean JSON error handler (prevents Express HTML stack trace leaks on 400/413)
